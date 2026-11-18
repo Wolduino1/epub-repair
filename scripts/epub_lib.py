@@ -1,0 +1,1793 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Shared, stdlib-only helpers for inspecting and validating EPUB files.
+
+The module deliberately avoids third-party dependencies. epubcheck is optional and
+lives in epubcheck_runner.py; everything here works on a bare Python install.
+"""
+
+from __future__ import annotations
+
+import codecs
+import html as html_module
+import os
+import posixpath
+import re
+import shutil
+import tempfile
+import urllib.parse
+import xml.etree.ElementTree as ET
+import zipfile
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+EPUB_NS = "http://www.idpf.org/2007/ops"
+OPF_NS = "http://www.idpf.org/2007/opf"
+DC_NS = "http://purl.org/dc/elements/1.1/"
+XHTML_NS = "http://www.w3.org/1999/xhtml"
+NCX_NS = "http://www.daisy.org/z3986/2005/ncx/"
+CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container"
+
+CONTENT_MEDIA_TYPES = {"application/xhtml+xml", "text/html", "application/xml"}
+CONTENT_EXTS = (".xhtml", ".html", ".htm")
+SKIP_DIRS = {"__MACOSX", ".git", ".svn", ".hg"}
+SKIP_FILES = {".DS_Store", "Thumbs.db"}
+
+# --- regexes -----------------------------------------------------------------
+
+TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.S | re.I)
+HTML_TAG_RE = re.compile(r"<html\b([^>]*)>", re.S | re.I)
+ATTR_RE = re.compile(
+    r"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", re.S
+)
+ID_RE = re.compile(
+    r"(?<![\w:.-])((?:xml:)?id)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", re.S | re.I
+)
+LINK_ATTR_RE = re.compile(
+    r"(?<![\w:.-])((?:xlink:)?href|src)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')",
+    re.S | re.I,
+)
+A_TAG_RE = re.compile(r"<a\b([^>]*)>(.*?)</a\s*>", re.S | re.I)
+EMPTY_PRIVATE_RE = re.compile(
+    r"<(span|a)\b([^>]*?)(?:/>|>\s*</\1\s*>)", re.S | re.I
+)
+NONEMPTY_PRIVATE_RE = re.compile(
+    r"<(span|a)\b([^>]*)>(.*?)</\1\s*>", re.S | re.I
+)
+NOTE_ELEM_RE = re.compile(
+    r"<(aside|div|section|li|p|span)\b([^>]*)>", re.I
+)
+CSS_ATTR_RE = re.compile(r"content\s*:\s*attr\(\s*['\"]?([A-Za-z0-9_:.-]+)", re.I)
+
+CJK_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
+KANA_RE = re.compile(r"[぀-ヿ]")
+HANGUL_RE = re.compile(r"[가-힯]")
+LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+class EpubError(Exception):
+    """Raised when an EPUB cannot be opened or its package cannot be located."""
+
+
+# --- small helpers -----------------------------------------------------------
+
+
+def localname(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower() if "}" in tag else tag.lower()
+
+
+def parse_attrs(attr_text: str) -> Dict[str, str]:
+    """Return lower-cased attribute name -> raw (still XML-escaped) value."""
+    out: Dict[str, str] = {}
+    for m in ATTR_RE.finditer(attr_text or ""):
+        name = m.group(1).lower()
+        value = m.group(2) if m.group(2) is not None else m.group(3)
+        out.setdefault(name, value or "")
+    return out
+
+
+def attr(attrs: Dict[str, str], *names: str) -> str:
+    for name in names:
+        if name.lower() in attrs:
+            return attrs[name.lower()]
+    return ""
+
+
+def normalize_space(value: str) -> str:
+    return re.sub(r"\s+", " ", value or "").strip()
+
+
+def strip_tags(value: str) -> str:
+    value = re.sub(r"<[^>]+>", " ", value or "")
+    return normalize_space(html_module.unescape(value))
+
+
+def escape_text(value: str) -> str:
+    return (
+        value.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def escape_attr(value: str) -> str:
+    return escape_text(value).replace('"', "&quot;")
+
+
+def sanitize_xml_id(value: str) -> str:
+    value = re.sub(r"[^A-Za-z0-9_.-]+", "_", value or "")
+    value = value.strip("._-") or "doc"
+    if not re.match(r"[A-Za-z_]", value):
+        value = "id_" + value
+    return value
+
+
+def script_stats(text: str) -> Dict[str, int]:
+    return {
+        "cjk": len(CJK_RE.findall(text or "")),
+        "kana": len(KANA_RE.findall(text or "")),
+        "hangul": len(HANGUL_RE.findall(text or "")),
+        "latin": len(LATIN_RE.findall(text or "")),
+    }
+
+
+def detect_script(text: str) -> str:
+    # Count visible text only; XHTML markup is mostly Latin letters and would
+    # otherwise drown out a short Chinese/Japanese document.
+    stats = script_stats(strip_tags(text))
+    total = stats["cjk"] + stats["kana"] + stats["hangul"] + stats["latin"]
+    if total < 40:
+        return ""
+    if stats["kana"] >= 20 and stats["kana"] > stats["cjk"] * 0.15:
+        return "ja"
+    if stats["hangul"] >= 20:
+        return "ko"
+    cjk_latin = stats["cjk"] + stats["latin"]
+    if cjk_latin and stats["cjk"] / cjk_latin >= 0.15:
+        return "zh"
+    return "en"
+
+
+def canonical_lang(script: str, current: str = "") -> str:
+    if script == "zh":
+        return "zh-CN"
+    if script == "ja":
+        return "ja"
+    if script == "ko":
+        return "ko"
+    if script == "en":
+        return "en"
+    return current or "en"
+
+
+def lang_matches(script: str, lang: str) -> bool:
+    lang = (lang or "").lower()
+    if not lang:
+        return False
+    if script == "zh":
+        return lang.startswith("zh") or lang in ("zho", "chi")
+    if script == "ja":
+        return lang.startswith("ja") or lang in ("jpn",)
+    if script == "ko":
+        return lang.startswith("ko") or lang in ("kor",)
+    if script == "en":
+        return lang.startswith("en")
+    return True
+
+
+def is_external_href(value: str) -> bool:
+    value = (value or "").strip()
+    return bool(
+        re.match(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//)", value)
+        and not value.startswith("#")
+    )
+
+
+def split_href(value: str) -> Tuple[str, str]:
+    """Split a URL-ish value into path and fragment, decoding percent escapes."""
+    value = (value or "").strip().replace("\\", "/")
+    fragment = ""
+    if "#" in value:
+        value, fragment = value.split("#", 1)
+    if "?" in value:
+        value = value.split("?", 1)[0]
+    return urllib.parse.unquote(value), fragment
+
+
+def human_size(num: int) -> str:
+    if num >= 1024 * 1024:
+        return "%.1f MB" % (num / 1024 / 1024)
+    if num >= 1024:
+        return "%.0f KB" % (num / 1024)
+    return "%d B" % num
+
+
+def truncate(text: str, limit: int = 160) -> str:
+    text = normalize_space(text)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def detect_declared_encoding(data: bytes) -> str:
+    head = data[:4096].decode("latin-1", "ignore")
+    m = re.search(
+        r"<\?xml[^>]*encoding\s*=\s*['\"]([A-Za-z0-9._-]+)['\"]", head, re.I
+    )
+    if m:
+        return m.group(1)
+    m = re.search(
+        r"<meta[^>]+charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", head, re.I
+    )
+    if m:
+        return m.group(1)
+    return ""
+
+
+def _try_decode(data: bytes, encoding: str) -> Optional[str]:
+    try:
+        return data.decode(encoding)
+    except (UnicodeDecodeError, LookupError):
+        return None
+
+
+def decode_bytes(data: bytes) -> Tuple[str, str, bool]:
+    """Decode bytes as text. Returns (text, encoding, had_bom)."""
+    if data.startswith(codecs.BOM_UTF8):
+        return data[len(codecs.BOM_UTF8) :].decode("utf-8", "replace"), "utf-8", True
+    if data.startswith(codecs.BOM_UTF16_LE):
+        return data.decode("utf-16-le", "replace"), "utf-16-le", True
+    if data.startswith(codecs.BOM_UTF16_BE):
+        return data.decode("utf-16-be", "replace"), "utf-16-be", True
+
+    declared = detect_declared_encoding(data)
+    if declared:
+        text = _try_decode(data, declared)
+        if text is not None:
+            return text, declared, False
+    candidates: List[str] = []
+    candidates += ["utf-8", "gb18030", "big5", "shift_jis", "cp1252"]
+    seen = set()
+    for encoding in candidates:
+        key = encoding.lower().replace("_", "-")
+        if key in seen:
+            continue
+        seen.add(key)
+        text = _try_decode(data, encoding)
+        if text is None:
+            continue
+        if key in {"gb18030", "big5", "shift-jis", "shift_jis", "cp1252"}:
+            stats = script_stats(text)
+            if stats["cjk"] + stats["kana"] + stats["hangul"] >= 20:
+                return text, encoding, False
+            if key == "cp1252":
+                return text, encoding, False
+            continue
+        return text, encoding, False
+    return data.decode("utf-8", "replace"), "utf-8-replace", False
+
+
+# --- data structures ---------------------------------------------------------
+
+
+@dataclass
+class DocInfo:
+    rel: str
+    text: str
+    encoding: str
+    had_bom: bool = False
+    title: str = ""
+    lang: str = ""
+    script: str = ""
+    ids: List[str] = field(default_factory=list)
+    noterefs: List[Dict[str, str]] = field(default_factory=list)
+    footnotes: List[Dict[str, str]] = field(default_factory=list)
+    private_notes: List[Dict[str, object]] = field(default_factory=list)
+    links: List[Dict[str, str]] = field(default_factory=list)
+    xml_error: str = ""
+
+    @property
+    def private_count(self) -> int:
+        return len(self.private_notes)
+
+
+@dataclass
+class Finding:
+    code: str
+    severity: str  # error | warning | info
+    message: str
+    count: int = 1
+    files: List[str] = field(default_factory=list)
+    repair: str = ""
+    evidence: str = ""
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "message": self.message,
+            "count": self.count,
+            "files": list(self.files),
+            "repair": self.repair,
+            "evidence": self.evidence,
+        }
+
+
+# --- EPUB book ---------------------------------------------------------------
+
+
+class EpubBook:
+    """An extracted EPUB package.
+
+    Use as a context manager so the temporary extraction directory is cleaned up:
+
+        with EpubBook(path) as book:
+            ...
+    """
+
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path)
+        self.tmpdir: Optional[str] = None
+        self.zip_names: List[str] = []
+        self.zip_infos: Dict[str, zipfile.ZipInfo] = {}
+        self.first_zip_info: Optional[zipfile.ZipInfo] = None
+        self.mimetype_content = ""
+        self.bad_zip_member: Optional[str] = None
+        self.opf_path = ""
+        self.opf_dir = ""
+        self.opf_text = ""
+        self.opf_parse_error = ""
+        self.container_ok = False
+        self.encryption = False
+        self.version = ""
+        self.unique_identifier = ""
+        self.metadata: Dict[str, object] = {}
+        self.manifest: List[Dict[str, object]] = []
+        self.spine: List[str] = []
+        self.spine_toc = ""
+        self.docs: Dict[str, DocInfo] = {}
+        self.extra_docs: List[str] = []
+        self.file_set: set = set()
+        self.lower_map: Dict[str, str] = {}
+        self._id_cache: Dict[str, set] = {}
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def __enter__(self) -> "EpubBook":
+        self.open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def open(self) -> "EpubBook":
+        if not os.path.isfile(self.path):
+            raise EpubError("文件不存在：%s" % self.path)
+        if not zipfile.is_zipfile(self.path):
+            raise EpubError("不是有效的 ZIP/EPUB 文件：%s" % self.path)
+
+        self.tmpdir = tempfile.mkdtemp(prefix="epub_repair_")
+        try:
+            with zipfile.ZipFile(self.path) as zf:
+                infos = zf.infolist()
+                self.first_zip_info = infos[0] if infos else None
+                self.bad_zip_member = zf.testzip()
+                self.zip_names = [i.filename for i in infos if not i.is_dir()]
+                self.zip_infos = {i.filename: i for i in infos}
+                if self.first_zip_info and not self.first_zip_info.is_dir():
+                    try:
+                        self.mimetype_content = zf.read(
+                            self.first_zip_info.filename
+                        ).decode("ascii", "replace")
+                    except Exception:
+                        self.mimetype_content = ""
+                self._safe_extract(zf)
+
+            self.file_set = set(self._walk_files())
+            self.lower_map = {p.lower(): p for p in self.file_set}
+            self.encryption = os.path.exists(
+                os.path.join(self.tmpdir, "META-INF", "encryption.xml")
+            )
+            self._locate_package()
+            self._parse_opf()
+            self.reload_docs()
+        except Exception:
+            self.close()
+            raise
+        return self
+
+    def close(self) -> None:
+        if self.tmpdir:
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+            self.tmpdir = None
+
+    # -- extraction --------------------------------------------------------
+
+    def _safe_extract(self, zf: zipfile.ZipFile) -> None:
+        base = os.path.realpath(self.tmpdir or "")
+        for info in zf.infolist():
+            name = info.filename
+            if not name or name.endswith("/"):
+                continue
+            parts = name.replace("\\", "/").split("/")
+            if name.startswith("/") or ".." in parts:
+                raise EpubError("压缩包包含不安全路径：%s" % name)
+            if parts[0] in SKIP_DIRS or parts[-1] in SKIP_FILES:
+                continue
+            target = os.path.realpath(os.path.join(base, *parts))
+            if not (target == base or target.startswith(base + os.sep)):
+                raise EpubError("压缩包包含越界路径：%s" % name)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+    def _walk_files(self) -> Iterable[str]:
+        base = self.tmpdir or ""
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            for name in files:
+                if name in SKIP_FILES:
+                    continue
+                rel = os.path.relpath(os.path.join(root, name), base)
+                yield rel.replace(os.sep, "/")
+
+    # -- package -----------------------------------------------------------
+
+    def _locate_package(self) -> None:
+        container = os.path.join(self.tmpdir or "", "META-INF", "container.xml")
+        if os.path.exists(container):
+            try:
+                with open(container, "rb") as fh:
+                    root = ET.fromstring(fh.read())
+                for el in root.iter():
+                    if localname(el.tag) == "rootfile":
+                        path = el.get("full-path") or ""
+                        if path:
+                            self.opf_path = path.replace("\\", "/")
+                            self.container_ok = True
+                            break
+            except ET.ParseError:
+                self.container_ok = False
+
+        if not self.opf_path or not self.exists(self.opf_path):
+            candidates = sorted(p for p in self.file_set if p.lower().endswith(".opf"))
+            if candidates:
+                self.opf_path = candidates[0]
+                self.container_ok = bool(container) and self.container_ok
+
+        if not self.opf_path or not self.exists(self.opf_path):
+            raise EpubError("找不到 OPF 包文件（container.xml 缺失或无效）")
+        self.opf_dir = posixpath.dirname(self.opf_path)
+
+    def _parse_opf(self) -> None:
+        self.opf_text = self.read_text(self.opf_path)
+        try:
+            root = ET.fromstring(self.opf_text)
+        except ET.ParseError as exc:
+            self.opf_parse_error = str(exc)
+            self._parse_opf_regex()
+            return
+
+        self.version = (root.get("version") or "").strip()
+        self.unique_identifier = root.get("unique-identifier") or ""
+
+        metadata_el = next(
+            (c for c in root if localname(c.tag) == "metadata"), None
+        )
+        metadata: Dict[str, object] = {
+            "titles": [],
+            "identifiers": [],
+            "creators": [],
+            "contributors": [],
+            "languages": [],
+            "dates": [],
+            "modified": "",
+            "cover_id": "",
+            "publisher": "",
+            "description": "",
+        }
+        if metadata_el is not None:
+            for el in list(metadata_el):
+                tag = localname(el.tag)
+                text = normalize_space("".join(el.itertext()))
+                if tag == "title":
+                    metadata["titles"].append(text)
+                elif tag == "identifier":
+                    metadata["identifiers"].append(
+                        {
+                            "id": el.get("id") or "",
+                            "value": text,
+                            "scheme": el.get(
+                                "{%s}scheme" % OPF_NS, ""
+                            )
+                            or el.get("scheme", ""),
+                        }
+                    )
+                elif tag == "creator":
+                    metadata["creators"].append(text)
+                elif tag == "contributor":
+                    metadata["contributors"].append(text)
+                elif tag == "language":
+                    metadata["languages"].append(text)
+                elif tag == "date":
+                    metadata["dates"].append(text)
+                elif tag == "publisher":
+                    metadata["publisher"] = text
+                elif tag == "description":
+                    metadata["description"] = text
+                elif tag == "meta":
+                    prop = el.get("property") or ""
+                    name = el.get("name") or ""
+                    if prop == "dcterms:modified":
+                        metadata["modified"] = text
+                    elif name.lower() == "cover":
+                        metadata["cover_id"] = el.get("content") or ""
+        self.metadata = metadata
+
+        manifest_el = next(
+            (c for c in root if localname(c.tag) == "manifest"), None
+        )
+        if manifest_el is not None:
+            for el in list(manifest_el):
+                if localname(el.tag) != "item":
+                    continue
+                self.manifest.append(
+                    {
+                        "id": el.get("id") or "",
+                        "href": (el.get("href") or "").replace("\\", "/"),
+                        "media_type": (el.get("media-type") or "").strip().lower(),
+                        "properties": (el.get("properties") or "").strip(),
+                        "fallback": el.get("fallback") or "",
+                    }
+                )
+
+        spine_el = next(
+            (c for c in root if localname(c.tag) == "spine"), None
+        )
+        if spine_el is not None:
+            self.spine_toc = spine_el.get("toc") or ""
+            for el in list(spine_el):
+                if localname(el.tag) == "itemref":
+                    idref = el.get("idref") or ""
+                    if idref:
+                        self.spine.append(idref)
+
+    def _parse_opf_regex(self) -> None:
+        m = re.search(r"<package\b[^>]*\bversion\s*=\s*['\"]([^'\"]+)", self.opf_text, re.I)
+        self.version = m.group(1) if m else ""
+        m = re.search(
+            r"<package\b[^>]*\bunique-identifier\s*=\s*['\"]([^'\"]+)",
+            self.opf_text,
+            re.I,
+        )
+        self.unique_identifier = m.group(1) if m else ""
+
+        for m in re.finditer(r"<item\b([^>]*)/?>", self.opf_text, re.I):
+            attrs = parse_attrs(m.group(1))
+            self.manifest.append(
+                {
+                    "id": attrs.get("id", ""),
+                    "href": attrs.get("href", "").replace("\\", "/"),
+                    "media_type": attrs.get("media-type", "").lower(),
+                    "properties": attrs.get("properties", ""),
+                    "fallback": attrs.get("fallback", ""),
+                }
+            )
+        for m in re.finditer(r"<itemref\b([^>]*)/?>", self.opf_text, re.I):
+            attrs = parse_attrs(m.group(1))
+            if attrs.get("idref"):
+                self.spine.append(attrs["idref"])
+        m = re.search(r"<spine\b([^>]*)>", self.opf_text, re.I)
+        if m:
+            self.spine_toc = parse_attrs(m.group(1)).get("toc", "")
+        self.metadata = {
+            "titles": re.findall(r"<dc:title\b[^>]*>(.*?)</dc:title>", self.opf_text, re.S | re.I),
+            "languages": re.findall(
+                r"<dc:language\b[^>]*>(.*?)</dc:language>", self.opf_text, re.S | re.I
+            ),
+            "identifiers": [],
+            "creators": [],
+            "contributors": [],
+            "dates": [],
+            "modified": "",
+            "cover_id": "",
+            "publisher": "",
+            "description": "",
+        }
+
+    # -- filesystem --------------------------------------------------------
+
+    def full_path(self, rel: str) -> str:
+        return os.path.join(self.tmpdir or "", *rel.split("/"))
+
+    def exists(self, rel: str) -> bool:
+        # Compare exact package names; os.path.exists() would hide case
+        # mismatches on macOS/Windows and defeat LINK-CASE detection.
+        return rel in self.file_set
+
+    def read_bytes(self, rel: str) -> bytes:
+        with open(self.full_path(rel), "rb") as fh:
+            return fh.read()
+
+    def read_text(self, rel: str) -> str:
+        text, _encoding, _bom = decode_bytes(self.read_bytes(rel))
+        return text
+
+    def write_text(self, rel: str, text: str) -> None:
+        path = self.full_path(rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(text.encode("utf-8"))
+        self.file_set.add(rel)
+        self.lower_map[rel.lower()] = rel
+
+    def resolve(self, base_rel: str, href: str) -> Optional[Tuple[str, str]]:
+        """Resolve href relative to base_rel. Returns (package_path, fragment).
+
+        Returns None for external URLs or paths escaping the package root.
+        """
+        if is_external_href(href):
+            return None
+        path, fragment = split_href(href)
+        if not path:
+            return base_rel, fragment
+        if path.startswith("/"):
+            target = posixpath.normpath(path.lstrip("/"))
+        else:
+            target = posixpath.normpath(
+                posixpath.join(posixpath.dirname(base_rel), path)
+            )
+        if target == "." or target.startswith("../") or target == "..":
+            return None
+        return target, fragment
+
+    def ids_for(self, rel: str) -> set:
+        if rel in self._id_cache:
+            return self._id_cache[rel]
+        if rel in self.docs:
+            ids = set(self.docs[rel].ids)
+        elif self.exists(rel):
+            text = self.read_text(rel)
+            ids = {m.group(2) if m.group(2) is not None else m.group(3) for m in ID_RE.finditer(text)}
+        else:
+            ids = set()
+        self._id_cache[rel] = ids
+        return ids
+
+    # -- documents ---------------------------------------------------------
+
+    def reload_docs(self) -> None:
+        self.docs = {}
+        self._id_cache = {}
+        manifest_paths = set()
+        for item in self.manifest:
+            href = str(item.get("href") or "")
+            media_type = str(item.get("media_type") or "")
+            if not href:
+                continue
+            resolved = self.resolve(self.opf_path, href)
+            if not resolved:
+                continue
+            rel = resolved[0]
+            manifest_paths.add(rel)
+            if not self.exists(rel):
+                continue
+            if media_type in CONTENT_MEDIA_TYPES or rel.lower().endswith(CONTENT_EXTS):
+                self.docs[rel] = self._load_doc(rel)
+        if not self.docs:
+            # Malformed packages: fall back to every XHTML/HTML file on disk.
+            for rel in sorted(self.file_set):
+                if rel.lower().endswith(CONTENT_EXTS):
+                    self.docs[rel] = self._load_doc(rel)
+                    manifest_paths.add(rel)
+        self.extra_docs = sorted(
+            p
+            for p in self.file_set
+            if p.lower().endswith(CONTENT_EXTS) and p not in manifest_paths
+        )
+
+    def _load_doc(self, rel: str) -> DocInfo:
+        text, encoding, had_bom = decode_bytes(self.read_bytes(rel))
+        doc = analyze_doc(rel, text)
+        doc.encoding = encoding
+        doc.had_bom = had_bom
+        return doc
+
+    def ordered_docs(self) -> List[DocInfo]:
+        id_to_path: Dict[str, str] = {}
+        for item in self.manifest:
+            resolved = self.resolve(self.opf_path, str(item.get("href") or ""))
+            if resolved:
+                id_to_path[str(item.get("id") or "")] = resolved[0]
+        ordered: List[DocInfo] = []
+        seen = set()
+        for idref in self.spine:
+            rel = id_to_path.get(idref)
+            if rel and rel in self.docs and rel not in seen:
+                ordered.append(self.docs[rel])
+                seen.add(rel)
+        for rel in sorted(self.docs):
+            if rel not in seen:
+                ordered.append(self.docs[rel])
+        return ordered
+
+    def manifest_item(self, item_id: str) -> Optional[Dict[str, object]]:
+        for item in self.manifest:
+            if item.get("id") == item_id:
+                return item
+        return None
+
+    def manifest_by_type(self, media_type: str) -> List[Dict[str, object]]:
+        return [i for i in self.manifest if i.get("media_type") == media_type]
+
+    def nav_item(self) -> Optional[Dict[str, object]]:
+        for item in self.manifest:
+            props = str(item.get("properties") or "").split()
+            if "nav" in props:
+                return item
+        return None
+
+    def pack_path(self, rel: str) -> str:
+        return self.full_path(rel)
+
+    def package_stat(self) -> Dict[str, object]:
+        total = 0
+        if self.tmpdir:
+            for root, _dirs, files in os.walk(self.tmpdir):
+                for name in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, name))
+                    except OSError:
+                        pass
+        zip_size = os.path.getsize(self.path) if os.path.exists(self.path) else total
+        return {
+            "file_count": len(self.file_set),
+            "size_bytes": zip_size,
+            "size_human": human_size(zip_size),
+            "unpacked_bytes": total,
+            "unpacked_human": human_size(total),
+        }
+
+
+# --- document analysis -------------------------------------------------------
+
+
+def analyze_doc(rel: str, text: str) -> DocInfo:
+    title = ""
+    m = TITLE_RE.search(text)
+    if m:
+        title = strip_tags(m.group(1))
+
+    lang = ""
+    m = HTML_TAG_RE.search(text)
+    if m:
+        attrs = parse_attrs(m.group(1))
+        lang = attr(attrs, "lang", "xml:lang")
+
+    ids: List[str] = []
+    for m in ID_RE.finditer(text):
+        value = m.group(2) if m.group(2) is not None else m.group(3)
+        if value:
+            ids.append(value)
+
+    links: List[Dict[str, str]] = []
+    for m in LINK_ATTR_RE.finditer(text):
+        name = m.group(1).lower()
+        value = m.group(2) if m.group(2) is not None else m.group(3)
+        if value is not None:
+            links.append({"attr": name, "value": value})
+
+    noterefs: List[Dict[str, str]] = []
+    for m in A_TAG_RE.finditer(text):
+        attrs = parse_attrs(m.group(1))
+        epub_type = attr(attrs, "epub:type")
+        if "noteref" not in epub_type.split():
+            continue
+        noterefs.append(
+            {
+                "href": attr(attrs, "href"),
+                "id": attr(attrs, "id"),
+                "text": strip_tags(m.group(2)),
+            }
+        )
+
+    footnotes: List[Dict[str, str]] = []
+    for m in NOTE_ELEM_RE.finditer(text):
+        attrs = parse_attrs(m.group(2))
+        epub_type = attr(attrs, "epub:type")
+        if not ({"footnote", "endnote"} & set(epub_type.split())):
+            continue
+        item_id = attr(attrs, "id")
+        if item_id:
+            footnotes.append({"id": item_id, "type": epub_type})
+
+    private_notes: List[Dict[str, object]] = []
+    for m in EMPTY_PRIVATE_RE.finditer(text):
+        attrs = parse_attrs(m.group(2))
+        key, value = _note_attr(attrs)
+        if key:
+            private_notes.append(
+                {
+                    "tag": m.group(1).lower(),
+                    "attr": key,
+                    "text": value,
+                    "inner": "",
+                    "empty": True,
+                }
+            )
+    for m in NONEMPTY_PRIVATE_RE.finditer(text):
+        attrs = parse_attrs(m.group(2))
+        key, value = _note_attr(attrs)
+        if not key:
+            continue
+        inner = m.group(3) or ""
+        if re.fullmatch(r"\s*", inner):
+            continue  # already counted by EMPTY_PRIVATE_RE
+        if len(strip_tags(inner)) <= 2:
+            # A visible "注" label is still a private note reference.
+            private_notes.append(
+                {
+                    "tag": m.group(1).lower(),
+                    "attr": key,
+                    "text": value,
+                    "inner": strip_tags(inner),
+                    "empty": False,
+                }
+            )
+
+    xml_error = ""
+    try:
+        ET.fromstring(text)
+    except ET.ParseError as exc:
+        xml_error = str(exc)
+
+    return DocInfo(
+        rel=rel,
+        text=text,
+        encoding="utf-8",
+        title=title,
+        lang=lang,
+        script=detect_script(text),
+        ids=ids,
+        noterefs=noterefs,
+        footnotes=footnotes,
+        private_notes=private_notes,
+        links=links,
+        xml_error=xml_error,
+    )
+
+
+def _note_attr(attrs: Dict[str, str]) -> Tuple[str, str]:
+    # WeRead uses "footernote" (footer note), not "footnote"; accept both plus
+    # the less common "endnote" spellings.
+    markers = ("footnote", "footernote", "endnote", "endernote")
+    for key, value in attrs.items():
+        if not key.startswith("data-"):
+            continue
+        if any(marker in key for marker in markers):
+            if (value or "").strip():
+                return key, value
+    return "", ""
+
+
+# --- NCX ---------------------------------------------------------------------
+
+
+def parse_ncx(text: str) -> List[Dict[str, object]]:
+    root = ET.fromstring(text)
+    nav_map = next((el for el in root.iter() if localname(el.tag) == "navmap"), None)
+    if nav_map is None:
+        return []
+
+    def walk(node: ET.Element) -> Optional[Dict[str, object]]:
+        if localname(node.tag) != "navpoint":
+            return None
+        label = ""
+        src = ""
+        for child in node:
+            tag = localname(child.tag)
+            if tag == "navlabel":
+                label = normalize_space("".join(child.itertext()))
+            elif tag == "content":
+                src = child.get("src") or ""
+        children = []
+        for child in node:
+            item = walk(child)
+            if item:
+                children.append(item)
+        return {"label": label, "src": src, "children": children}
+
+    return [item for item in (walk(c) for c in nav_map) if item]
+
+
+def flatten_ncx(
+    entries: Sequence[Dict[str, object]], parent_label: str = ""
+) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    for entry in entries:
+        label = str(entry.get("label") or "")
+        src = str(entry.get("src") or "")
+        out.append({"label": label, "src": src, "parent": parent_label})
+        out.extend(flatten_ncx(entry.get("children") or [], label or parent_label))
+    return out
+
+
+def ncx_title_map(entries: Sequence[Dict[str, object]]) -> Dict[str, str]:
+    """Map package path -> best human title, preferring a non-numeric parent."""
+    mapping: Dict[str, str] = {}
+    for item in flatten_ncx(entries):
+        src = item["src"]
+        if not src:
+            continue
+        path = src.split("#", 1)[0]
+        label = item["label"].strip()
+        parent = item["parent"].strip()
+        if re.fullmatch(r"\d+", label) and parent:
+            label = parent
+        if path and label and path not in mapping:
+            mapping[path] = label
+    return mapping
+
+
+# --- analyzer ----------------------------------------------------------------
+
+
+PROFILE_PREFIXES = {
+    "open": ("PKG-", "OPF-", "NAV-", "NCX-", "XML-", "XHTML-", "ENC-", "RESOURCE-"),
+    "footnote": ("NOTE-", "CSS-", "XHTML-NS", "LINK-DANGLING", "ID-DUPLICATE", "OPF-VERSION"),
+    "encoding": ("ENC-", "XML-ENTITY", "XML-PARSE"),
+    "toc": ("NAV-", "NCX-", "OPF-SPINE", "LINK-DANGLING", "ID-DUPLICATE"),
+    "layout": ("CSS-", "RESOURCE-", "LINK-", "OPF-METADATA"),
+}
+
+PROFILE_LABELS = {
+    "auto": "自动",
+    "open": "打不开/导入失败",
+    "footnote": "注释/脚注",
+    "encoding": "编码/乱码",
+    "toc": "目录/跳转",
+    "layout": "排版/资源",
+    "deep": "完整",
+}
+
+SEVERITY_LABELS = {"error": "错误", "warning": "警告", "info": "提示"}
+
+
+class Analyzer:
+    def __init__(self, book: EpubBook):
+        self.book = book
+        self.issues: Dict[str, Finding] = {}
+        self.counts: Dict[str, int] = {
+            "private_notes": 0,
+            "noterefs": 0,
+            "footnotes": 0,
+        }
+        self._noteref_targets: set = set()
+        self._footnote_ids: List[Tuple[str, str]] = []
+        self._run()
+
+    def _issue(
+        self,
+        code: str,
+        severity: str,
+        message: str,
+        file: str = "",
+        repair: str = "",
+        evidence: str = "",
+        count: int = 1,
+    ) -> None:
+        finding = self.issues.get(code)
+        if finding is None:
+            self.issues[code] = Finding(
+                code=code,
+                severity=severity,
+                message=message,
+                count=count,
+                files=[file] if file else [],
+                repair=repair,
+                evidence=truncate(evidence) if evidence else "",
+            )
+        else:
+            finding.count += count
+            if file and file not in finding.files and len(finding.files) < 8:
+                finding.files.append(file)
+            if evidence and not finding.evidence:
+                finding.evidence = truncate(evidence)
+
+    def _run(self) -> None:
+        self._check_package()
+        self._check_opf()
+        self._check_docs()
+        self._check_css()
+        self._check_orphans()
+
+    # -- package -----------------------------------------------------------
+
+    def _check_package(self) -> None:
+        book = self.book
+        first = book.first_zip_info
+        if first is None:
+            self._issue("PKG-ZIP", "error", "ZIP 内没有文件。", repair="packaging")
+        else:
+            if first.filename != "mimetype":
+                self._issue(
+                    "PKG-MIMETYPE",
+                    "error",
+                    "mimetype 不是压缩包的第一条。",
+                    repair="packaging",
+                    evidence=first.filename,
+                )
+            elif first.compress_type != zipfile.ZIP_STORED:
+                self._issue(
+                    "PKG-MIMETYPE",
+                    "error",
+                    "mimetype 被压缩，OCF 要求以 STORE 方式存放。",
+                    repair="packaging",
+                )
+            elif book.mimetype_content.strip() != "application/epub+zip":
+                self._issue(
+                    "PKG-MIMETYPE",
+                    "error",
+                    "mimetype 内容不是 application/epub+zip。",
+                    repair="packaging",
+                    evidence=book.mimetype_content,
+                )
+        if book.bad_zip_member:
+            self._issue(
+                "PKG-ZIP",
+                "error",
+                "ZIP 内有损坏的成员，解压可能不完整。",
+                repair="packaging",
+                evidence=book.bad_zip_member,
+            )
+        if book.encryption:
+            self._issue(
+                "PKG-ENCRYPTION",
+                "error",
+                "检测到 META-INF/encryption.xml：文件可能受 DRM/加密保护。",
+                repair="",
+            )
+        if not book.container_ok:
+            self._issue(
+                "PKG-CONTAINER",
+                "error",
+                "META-INF/container.xml 缺失或无法解析。",
+                repair="packaging",
+            )
+        if not book.spine:
+            self._issue("OPF-SPINE", "error", "spine 为空，阅读器不知道正文顺序。", repair="")
+
+    # -- OPF ---------------------------------------------------------------
+
+    def _check_opf(self) -> None:
+        book = self.book
+        if book.opf_parse_error:
+            self._issue(
+                "OPF-PARSE",
+                "error",
+                "OPF 不是良构 XML，阅读器可能直接打不开。",
+                file=book.opf_path,
+                repair="",
+                evidence=book.opf_parse_error,
+            )
+            return
+
+        version = (book.version or "").strip()
+        if version.startswith("2"):
+            self._issue(
+                "OPF-VERSION",
+                "warning",
+                "这是 EPUB 2.0；若要用标准弹窗脚注，需要补 EPUB3 语义/nav。",
+                file=book.opf_path,
+                repair="epub3",
+                evidence="version=%s" % version,
+            )
+        elif version and not version.startswith("3"):
+            self._issue(
+                "OPF-VERSION",
+                "error",
+                "无法识别的 EPUB 版本：%s" % version,
+                file=book.opf_path,
+                evidence="version=%s" % version,
+            )
+
+        metadata = book.metadata or {}
+        titles = metadata.get("titles") or []
+        languages = metadata.get("languages") or []
+        identifiers = metadata.get("identifiers") or []
+        if not titles:
+            self._issue("OPF-METADATA", "error", "缺少 dc:title。", repair="metadata")
+        if not languages:
+            self._issue("OPF-METADATA", "error", "缺少 dc:language。", repair="metadata")
+        if not identifiers:
+            self._issue("OPF-METADATA", "error", "缺少 dc:identifier。", repair="metadata")
+        else:
+            unique = book.unique_identifier
+            if unique and not any(i.get("id") == unique for i in identifiers):
+                self._issue(
+                    "OPF-METADATA",
+                    "error",
+                    "unique-identifier 指向的 dc:identifier 不存在。",
+                    evidence=unique,
+                    repair="metadata",
+                )
+        if version.startswith("3") and not metadata.get("modified"):
+            self._issue(
+                "OPF-METADATA",
+                "error",
+                "EPUB3 缺少 dcterms:modified。",
+                repair="epub3",
+            )
+
+        # manifest
+        seen_ids: Dict[str, int] = {}
+        seen_hrefs: Dict[str, int] = {}
+        manifest_ids = set()
+        for item in book.manifest:
+            item_id = str(item.get("id") or "")
+            href = str(item.get("href") or "")
+            if not item_id:
+                self._issue("OPF-MANIFEST", "error", "manifest 中有 item 缺少 id。", repair="")
+                continue
+            manifest_ids.add(item_id)
+            seen_ids[item_id] = seen_ids.get(item_id, 0) + 1
+            if href:
+                seen_hrefs[href] = seen_hrefs.get(href, 0) + 1
+            if not href:
+                self._issue(
+                    "OPF-MANIFEST",
+                    "error",
+                    "manifest item 缺少 href。",
+                    file=book.opf_path,
+                    evidence=item_id,
+                )
+                continue
+            resolved = book.resolve(book.opf_path, href)
+            if resolved is None:
+                self._issue(
+                    "OPF-MANIFEST",
+                    "error",
+                    "manifest href 越界：%s" % href,
+                    file=book.opf_path,
+                    evidence=item_id,
+                )
+            elif not book.exists(resolved[0]):
+                actual = book.lower_map.get(resolved[0].lower())
+                if actual:
+                    self._issue(
+                        "LINK-CASE",
+                        "warning",
+                        "manifest 路径大小写不匹配：%s → %s" % (href, actual),
+                        file=book.opf_path,
+                        repair="resources",
+                        evidence=item_id,
+                    )
+                else:
+                    self._issue(
+                        "OPF-MANIFEST",
+                        "error",
+                        "manifest 指向的文件不存在：%s" % href,
+                        file=book.opf_path,
+                        evidence=item_id,
+                    )
+        for item_id, count in seen_ids.items():
+            if count > 1:
+                self._issue(
+                    "OPF-MANIFEST",
+                    "error",
+                    "manifest 中 id 重复：%s" % item_id,
+                    file=book.opf_path,
+                    count=count - 1,
+                )
+        for href, count in seen_hrefs.items():
+            if count > 1:
+                self._issue(
+                    "OPF-MANIFEST",
+                    "warning",
+                    "manifest 中 href 重复：%s" % href,
+                    file=book.opf_path,
+                    count=count - 1,
+                )
+
+        # spine
+        for idref in book.spine:
+            if idref not in manifest_ids:
+                self._issue(
+                    "OPF-SPINE",
+                    "error",
+                    "spine 引用了不存在的 manifest id：%s" % idref,
+                    file=book.opf_path,
+                    evidence=idref,
+                )
+        if book.spine_toc and book.spine_toc not in manifest_ids:
+            self._issue(
+                "OPF-SPINE",
+                "error",
+                "spine 的 toc 属性指向不存在的 id：%s" % book.spine_toc,
+                file=book.opf_path,
+                repair="nav",
+                evidence=book.spine_toc,
+            )
+
+        # cover
+        cover_id = str(metadata.get("cover_id") or "")
+        if cover_id and not book.manifest_item(cover_id):
+            self._issue(
+                "OPF-METADATA",
+                "warning",
+                "cover 元数据指向不存在的 manifest id：%s" % cover_id,
+                repair="epub3",
+                evidence=cover_id,
+            )
+
+        # nav / ncx
+        nav = book.nav_item()
+        if version.startswith("3") and nav is None:
+            self._issue(
+                "NAV-MISSING",
+                "error",
+                "EPUB3 缺少 properties=\"nav\" 的导航文档。",
+                repair="nav",
+            )
+        if nav is not None:
+            resolved = book.resolve(book.opf_path, str(nav.get("href") or ""))
+            if resolved is None or not book.exists(resolved[0]):
+                self._issue(
+                    "NAV-MISSING",
+                    "error",
+                    "导航文档不存在：%s" % nav.get("href"),
+                    repair="nav",
+                )
+            else:
+                self._check_nav_doc(resolved[0])
+
+        ncx_items = book.manifest_by_type("application/x-dtbncx+xml")
+        if version.startswith("2") and not ncx_items:
+            self._issue(
+                "NCX-MISSING",
+                "warning",
+                "EPUB2 缺少 NCX 目录；旧阅读器可能没有目录。",
+                repair="nav",
+            )
+        for item in ncx_items:
+            resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+            if resolved is None or not book.exists(resolved[0]):
+                self._issue(
+                    "NCX-BROKEN",
+                    "error",
+                    "NCX 文件不存在：%s" % item.get("href"),
+                    repair="nav",
+                )
+                continue
+            try:
+                entries = parse_ncx(book.read_text(resolved[0]))
+            except ET.ParseError as exc:
+                self._issue(
+                    "NCX-BROKEN",
+                    "error",
+                    "NCX 不是良构 XML。",
+                    file=resolved[0],
+                    repair="nav",
+                    evidence=str(exc),
+                )
+                continue
+            for entry in flatten_ncx(entries):
+                src = entry.get("src") or ""
+                target = book.resolve(resolved[0], src)
+                if target is None or not book.exists(target[0]):
+                    self._issue(
+                        "NCX-BROKEN",
+                        "error",
+                        "NCX 指向不存在的文件：%s" % src,
+                        file=resolved[0],
+                        evidence=entry.get("label", ""),
+                    )
+
+    def _check_nav_doc(self, rel: str) -> None:
+        book = self.book
+        try:
+            text = book.read_text(rel)
+            ET.fromstring(text)
+        except (ET.ParseError, OSError) as exc:
+            self._issue(
+                "NAV-BROKEN",
+                "error",
+                "导航文档不是良构 XML。",
+                file=rel,
+                repair="nav",
+                evidence=str(exc),
+            )
+            return
+        if "epub:type" not in text or "toc" not in text:
+            self._issue(
+                "NAV-BROKEN",
+                "warning",
+                "导航文档里找不到 epub:type=\"toc\"。",
+                file=rel,
+                repair="nav",
+            )
+        for m in LINK_ATTR_RE.finditer(text):
+            value = m.group(2) if m.group(2) is not None else m.group(3)
+            if not value or is_external_href(value):
+                continue
+            target = book.resolve(rel, value)
+            if target is None or not book.exists(target[0]):
+                self._issue(
+                    "NAV-BROKEN",
+                    "error",
+                    "导航链接指向不存在的文件：%s" % value,
+                    file=rel,
+                    repair="nav",
+                )
+            elif target[1] and target[1] not in book.ids_for(target[0]):
+                self._issue(
+                    "NAV-BROKEN",
+                    "error",
+                    "导航链接指向不存在的锚点：%s" % value,
+                    file=rel,
+                    repair="nav",
+                )
+
+    # -- documents ---------------------------------------------------------
+
+    def _check_docs(self) -> None:
+        book = self.book
+        lang_counts: Dict[str, int] = {}
+        for doc in book.ordered_docs():
+            if doc.script:
+                lang_counts[doc.script] = lang_counts.get(doc.script, 0) + 1
+
+            self.counts["private_notes"] += doc.private_count
+            self.counts["noterefs"] += len(doc.noterefs)
+            self.counts["footnotes"] += len(doc.footnotes)
+
+            if doc.private_count:
+                self._issue(
+                    "NOTE-PRIVATE",
+                    "error",
+                    "注释只存在于私有属性中，标准阅读器读不到。",
+                    file=doc.rel,
+                    repair="footnotes",
+                    evidence="%s ×%d，例：%s"
+                    % (
+                        doc.private_notes[0].get("attr"),
+                        doc.private_count,
+                        doc.private_notes[0].get("text"),
+                    ),
+                    count=doc.private_count,
+                )
+                others = [n for n in doc.private_notes if not n.get("empty")]
+                if others:
+                    self._issue(
+                        "NOTE-PRIVATE-OTHER",
+                        "warning",
+                        "私有注释元素内部还有可见文字，脚本不会自动改写，需人工确认。",
+                        file=doc.rel,
+                        evidence=str(others[0].get("inner")),
+                        count=len(others),
+                    )
+
+            if doc.xml_error:
+                self._issue(
+                    "XML-PARSE",
+                    "error",
+                    "XHTML 不是良构 XML，阅读器可能渲染异常或直接打不开。",
+                    file=doc.rel,
+                    evidence=doc.xml_error,
+                )
+                if "entity" in doc.xml_error.lower():
+                    self._issue(
+                        "XML-ENTITY",
+                        "error",
+                        "文档包含未声明的 HTML 实体（如 &nbsp;）。",
+                        file=doc.rel,
+                        repair="entities",
+                    )
+
+            if "epub:type" in doc.text and "xmlns:epub" not in doc.text:
+                self._issue(
+                    "XHTML-NS-EPUB",
+                    "error",
+                    "使用了 epub:type，但 <html> 没有声明 xmlns:epub，语义不生效。",
+                    file=doc.rel,
+                    repair="epub3",
+                )
+
+            if not doc.title or re.fullmatch(r"\d+", doc.title.strip()):
+                self._issue(
+                    "XHTML-TITLE",
+                    "info",
+                    "文档标题为空或只是数字。",
+                    file=doc.rel,
+                    repair="titles",
+                    evidence=doc.title,
+                )
+
+            if doc.script in ("zh", "ja", "ko") and not lang_matches(doc.script, doc.lang):
+                self._issue(
+                    "XHTML-LANG",
+                    "warning",
+                    "正文脚本是 %s，但 lang=%s。"
+                    % (doc.script, doc.lang or "（空）"),
+                    file=doc.rel,
+                    repair="language",
+                )
+
+            if doc.encoding not in ("utf-8", "utf8", "ascii", "us-ascii"):
+                self._issue(
+                    "ENC-NON-UTF8",
+                    "warning",
+                    "文档编码是 %s，已按该编码读取；可转为 UTF-8。" % doc.encoding,
+                    file=doc.rel,
+                    repair="encoding",
+                )
+
+            seen_ids: Dict[str, int] = {}
+            for item_id in doc.ids:
+                seen_ids[item_id] = seen_ids.get(item_id, 0) + 1
+            for item_id, count in seen_ids.items():
+                if count > 1:
+                    self._issue(
+                        "ID-DUPLICATE",
+                        "error",
+                        "同一文档内 id 重复：%s" % item_id,
+                        file=doc.rel,
+                        evidence=item_id,
+                        count=count - 1,
+                    )
+
+            for ref in doc.noterefs:
+                href = ref.get("href") or ""
+                if not href:
+                    self._issue(
+                        "NOTE-NOTEREF-DANGLING",
+                        "error",
+                        "noteref 没有 href。",
+                        file=doc.rel,
+                        evidence=ref.get("text", ""),
+                    )
+                    continue
+                target = book.resolve(doc.rel, href)
+                if target is None or not book.exists(target[0]):
+                    self._issue(
+                        "NOTE-NOTEREF-DANGLING",
+                        "error",
+                        "noteref 指向不存在的文件：%s" % href,
+                        file=doc.rel,
+                    )
+                    continue
+                if target[1]:
+                    self._noteref_targets.add((target[0], target[1]))
+                    if target[1] not in book.ids_for(target[0]):
+                        self._issue(
+                            "NOTE-NOTEREF-DANGLING",
+                            "error",
+                            "noteref 指向不存在的锚点：%s" % href,
+                            file=doc.rel,
+                            evidence=ref.get("text", ""),
+                        )
+                else:
+                    self._issue(
+                        "NOTE-NOTEREF-DANGLING",
+                        "warning",
+                        "noteref 没有指向锚点，只会跳到文件开头：%s" % href,
+                        file=doc.rel,
+                    )
+
+            for note in doc.footnotes:
+                self._footnote_ids.append((doc.rel, note["id"]))
+
+            for link in doc.links:
+                value = link.get("value") or ""
+                if not value or is_external_href(value) or value.startswith("#"):
+                    if value.startswith("#") and len(value) > 1:
+                        frag = urllib.parse.unquote(value[1:])
+                        if frag not in book.ids_for(doc.rel):
+                            self._issue(
+                                "LINK-DANGLING",
+                                "error",
+                                "锚点不存在：%s" % value,
+                                file=doc.rel,
+                            )
+                    continue
+                target = book.resolve(doc.rel, value)
+                if target is None:
+                    self._issue(
+                        "LINK-DANGLING",
+                        "error",
+                        "链接越界或无法解析：%s" % value,
+                        file=doc.rel,
+                    )
+                    continue
+                rel, frag = target
+                if not book.exists(rel):
+                    if rel.lower() in book.lower_map:
+                        self._issue(
+                            "LINK-CASE",
+                            "warning",
+                            "路径大小写不匹配：%s → %s"
+                            % (value, book.lower_map[rel.lower()]),
+                            file=doc.rel,
+                            repair="resources",
+                            evidence=value,
+                        )
+                    else:
+                        code = "RESOURCE-MISSING" if link.get("attr") == "src" else "LINK-DANGLING"
+                        self._issue(
+                            code,
+                            "error",
+                            "引用的文件不存在：%s" % value,
+                            file=doc.rel,
+                            evidence=value,
+                        )
+                    continue
+                if frag and frag not in book.ids_for(rel):
+                    self._issue(
+                        "LINK-DANGLING",
+                        "error",
+                        "链接指向不存在的锚点：%s" % value,
+                        file=doc.rel,
+                        evidence=value,
+                    )
+
+        # Aggregate the dominant script for language advice.
+        if lang_counts:
+            dominant = max(lang_counts, key=lang_counts.get)
+            if dominant in ("zh", "ja", "ko"):
+                book.metadata["_dominant_script"] = dominant
+
+    def _check_orphans(self) -> None:
+        footnote_ids = set(self._footnote_ids)
+        for rel, item_id in footnote_ids:
+            if (rel, item_id) not in self._noteref_targets:
+                self._issue(
+                    "NOTE-ORPHAN",
+                    "warning",
+                    "注释存在，但没有任何 noteref 指向它。",
+                    file=rel,
+                    evidence=item_id,
+                )
+        for rel, item_id in self._noteref_targets:
+            if (rel, item_id) not in footnote_ids:
+                self._issue(
+                    "NOTE-NOTEREF-TARGET",
+                    "warning",
+                    "noteref 指向的元素没有 epub:type=\"footnote\"/\"endnote\"。",
+                    file=rel,
+                    evidence=item_id,
+                )
+
+    # -- CSS ---------------------------------------------------------------
+
+    def _css_files(self) -> List[str]:
+        files: List[str] = []
+        for item in self.book.manifest_by_type("text/css"):
+            resolved = self.book.resolve(self.book.opf_path, str(item.get("href") or ""))
+            if resolved and self.book.exists(resolved[0]):
+                files.append(resolved[0])
+        for doc in self.book.docs.values():
+            for link in doc.links:
+                if link.get("attr") not in ("href",):
+                    continue
+                value = link.get("value") or ""
+                if not value.lower().split("?")[0].endswith(".css"):
+                    continue
+                target = self.book.resolve(doc.rel, value)
+                if target and self.book.exists(target[0]) and target[0] not in files:
+                    files.append(target[0])
+        return files
+
+    def _check_css(self) -> None:
+        pcalibre_used = any(
+            'class="pcalibre' in doc.text or "class='pcalibre" in doc.text
+            for doc in self.book.docs.values()
+        )
+        for rel in self._css_files():
+            try:
+                css = self.book.read_text(rel)
+            except OSError:
+                continue
+            if "attr(data-wr-footernote" in css or (
+                "attr(data-" in css and ("footnote" in css or "footernote" in css)
+            ):
+                self._issue(
+                    "CSS-TOOLTIP",
+                    "warning",
+                    "CSS 用 content:attr(...) 自制浮层提示，常见表现为悬停黑框。",
+                    file=rel,
+                    repair="css",
+                    evidence="content: attr(data-*-footnote)",
+                )
+            elif ".pcalibre1:hover" in css:
+                self._issue(
+                    "CSS-TOOLTIP",
+                    "warning",
+                    "存在 .pcalibre1:hover 规则，可能渲染成黑框。",
+                    file=rel,
+                    repair="css",
+                    evidence=".pcalibre1:hover",
+                )
+            if re.search(r"\.pcalibre\b", css) and not pcalibre_used:
+                self._issue(
+                    "CSS-PCALIBRE-ORPHAN",
+                    "info",
+                    ".pcalibre 图标规则已没有元素使用。",
+                    file=rel,
+                    repair="css",
+                )
+
+    # -- report ------------------------------------------------------------
+
+    def choose_profile(self, requested: str = "auto") -> str:
+        if requested and requested != "auto":
+            return requested
+        if any(code.startswith(("PKG-", "OPF-PARSE")) for code in self.issues):
+            return "open"
+        if self.counts["private_notes"]:
+            return "footnote"
+        if any(code.startswith("ENC-") or code == "XML-ENTITY" for code in self.issues):
+            return "encoding"
+        if any(code.startswith(("NAV-", "NCX-", "OPF-SPINE")) for code in self.issues):
+            return "toc"
+        if any(code.startswith(("RESOURCE-", "LINK-CASE", "CSS-")) for code in self.issues):
+            return "layout"
+        if any(code.startswith("NOTE-") for code in self.issues):
+            return "footnote"
+        return "deep"
+
+    def visible_findings(self, profile: str) -> List[Finding]:
+        findings = sorted(
+            self.issues.values(),
+            key=lambda f: ({"error": 0, "warning": 1, "info": 2}.get(f.severity, 3), f.code),
+        )
+        if profile == "deep":
+            return findings
+        prefixes = PROFILE_PREFIXES.get(profile, ())
+        visible = []
+        for finding in findings:
+            if finding.severity == "error" or finding.code.startswith(prefixes):
+                visible.append(finding)
+        return visible
+
+
+class Report:
+    def __init__(
+        self,
+        book: EpubBook,
+        analyzer: Analyzer,
+        findings: List[Finding],
+        profile: str,
+        requested_profile: str,
+    ):
+        self.book = book
+        self.analyzer = analyzer
+        self.findings = findings
+        self.profile = profile
+        self.requested_profile = requested_profile
+
+    @property
+    def errors(self) -> int:
+        return sum(1 for f in self.findings if f.severity == "error")
+
+    @property
+    def warnings(self) -> int:
+        return sum(1 for f in self.findings if f.severity == "warning")
+
+    @property
+    def infos(self) -> int:
+        return sum(1 for f in self.findings if f.severity == "info")
+
+    def stats(self) -> Dict[str, object]:
+        package = self.book.package_stat()
+        counts = self.analyzer.counts
+        return {
+            "file": os.path.basename(self.book.path),
+            "size_bytes": package["size_bytes"],
+            "size_human": package["size_human"],
+            "unpacked_human": package["unpacked_human"],
+            "epub_version": self.book.version or "unknown",
+            "package": self.book.opf_path,
+            "documents": len(self.book.docs),
+            "files": package["file_count"],
+            "private_notes": counts["private_notes"],
+            "noterefs": counts["noterefs"],
+            "footnotes": counts["footnotes"],
+            "errors": self.errors,
+            "warnings": self.warnings,
+            "infos": self.infos,
+            "profile": self.profile,
+            "profile_label": PROFILE_LABELS.get(self.profile, self.profile),
+            "requested_profile": self.requested_profile,
+        }
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "stats": self.stats(),
+            "findings": [f.to_dict() for f in self.findings],
+        }
+
+    def to_markdown(self, verbose: bool = False) -> str:
+        stats = self.stats()
+        lines: List[str] = []
+        lines.append("# EPUB 体检报告：%s" % stats["file"])
+        lines.append("")
+        lines.append("- 规范版本：EPUB %s" % stats["epub_version"])
+        lines.append("- 包路径：`%s`" % stats["package"])
+        lines.append(
+            "- 内容文档：%s；文件：%s；大小：%s（解包 %s）"
+            % (
+                stats["documents"],
+                stats["files"],
+                stats["size_human"],
+                stats["unpacked_human"],
+            )
+        )
+        lines.append(
+            "- 注释：私有属性 %s / noteref %s / footnote %s"
+            % (stats["private_notes"], stats["noterefs"], stats["footnotes"])
+        )
+        lines.append(
+            "- 剖面：%s（%s）"
+            % (stats["profile_label"], stats["profile"])
+        )
+        lines.append("")
+        lines.append(
+            "## 结论\n\n发现 %d 个错误、%d 个警告、%d 个提示。"
+            % (stats["errors"], stats["warnings"], stats["infos"])
+        )
+        if not self.findings:
+            lines.append("\n未发现该剖面下的问题。")
+        else:
+            lines.append("")
+            lines.append("## 问题")
+            for finding in self.findings:
+                lines.append("")
+                lines.append(
+                    "### [%s] `%s` ×%d"
+                    % (
+                        SEVERITY_LABELS.get(finding.severity, finding.severity),
+                        finding.code,
+                        finding.count,
+                    )
+                )
+                lines.append("")
+                lines.append(finding.message)
+                if finding.files:
+                    shown = finding.files if verbose else finding.files[:2]
+                    more = "" if verbose or len(finding.files) <= 2 else " …"
+                    lines.append("- 文件：%s%s" % (", ".join("`%s`" % f for f in shown), more))
+                if finding.evidence:
+                    lines.append("- 证据：`%s`" % finding.evidence.replace("`", "'"))
+                if finding.repair:
+                    lines.append("- 可修复项：`%s`" % finding.repair)
+                else:
+                    lines.append("- 处理：仅报告，需人工判断")
+        if self.profile != "deep":
+            visible_ids = {id(f) for f in self.findings}
+            hidden_fixable = [
+                f
+                for f in self.analyzer.issues.values()
+                if id(f) not in visible_ids and f.repair
+            ]
+            if hidden_fixable:
+                lines.append("")
+                lines.append("## 其他可修复项（本次剖面未展开）")
+                lines.append("")
+                for finding in sorted(hidden_fixable, key=lambda f: f.code):
+                    lines.append(
+                        "- `%s` ×%d：%s（修复项 `%s`）"
+                        % (
+                            finding.code,
+                            finding.count,
+                            finding.message,
+                            finding.repair,
+                        )
+                    )
+            lines.append("")
+            lines.append(
+                "> 仅显示 `%s` 剖面及全部错误。需要完整报告时加 `--deep`。"
+                % self.profile
+            )
+        return "\n".join(lines) + "\n"
+
+
+def open_book(path: str) -> EpubBook:
+    return EpubBook(path).open()

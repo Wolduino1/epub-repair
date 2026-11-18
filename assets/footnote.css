@@ -1,0 +1,55 @@
+/* epub-repair: footnotes */
+.noteref {
+  text-decoration: none;
+  color: #1a4f8a;
+  font-size: 0.75em;
+  line-height: 0;
+  vertical-align: super;
+  padding: 0 0.1em;
+}
+.noteref sup {
+  font-size: 1em;
+  line-height: 0;
+  vertical-align: super;
+}
+.footnotes {
+  display: block;
+  margin: 2em 0 1em;
+}
+.fn-sep {
+  display: block;
+  width: 32%;
+  border: 0;
+  border-top: 1px solid #b5b5b5;
+  margin: 0 0 1em 0;
+}
+.fn-title {
+  display: block;
+  font-size: 1.05em;
+  font-weight: bold;
+  text-align: left;
+  text-indent: 0;
+  margin: 0 0 0.9em 0;
+}
+.footnote {
+  display: block;
+  font-size: 0.85em;
+  line-height: 1.55;
+  text-align: justify;
+  text-indent: -1.8em;
+  padding-left: 1.8em;
+  margin: 0 0 0.7em 0;
+  overflow-wrap: break-word;
+  word-wrap: break-word;
+}
+.footnote p {
+  text-indent: 0;
+  margin: 0;
+  font-size: 1em;
+}
+.fn-num {
+  text-decoration: none;
+  color: #1a4f8a;
+  font-weight: bold;
+  margin-right: 0.6em;
+}
