@@ -59,6 +59,26 @@ NOTE_ELEM_RE = re.compile(
 )
 CSS_ATTR_RE = re.compile(r"content\s*:\s*attr\(\s*['\"]?([A-Za-z0-9_:.-]+)", re.I)
 
+NOTE_HEADING_RE = re.compile(r">\s*注释\s*<")
+NOTE_P_RE = re.compile(r"<p\b([^>]*)>(.*?)</p\s*>", re.S | re.I)
+NOTE_LEAD_RE = re.compile(
+    r"^\s*(?:<a\b[^>]*>\s*</a>\s*)*"
+    r"<a\b([^>]*)>\s*<span\b[^>]*>\s*\[(\d+)\]\s*</span>\s*</a>",
+    re.S | re.I,
+)
+NOTE_LINK_RE = re.compile(
+    r"<a\b([^>]*)>\s*<span\b[^>]*>\s*\[(\d+)\]\s*</span>\s*</a>",
+    re.S | re.I,
+)
+OL_NOTE_RE = re.compile(
+    r"<ol\b([^>]*)>\s*<li\b([^>]*)>(.*?)</li\s*>\s*</ol\s*>",
+    re.S | re.I,
+)
+SUP_ICON_RE = re.compile(
+    r"<sup\b([^>]*)>\s*<small\b[^>]*>\s*<img\b([^>]*?)/?>\s*</small>\s*</sup\s*>",
+    re.S | re.I,
+)
+
 CJK_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 KANA_RE = re.compile(r"[぀-ヿ]")
 HANGUL_RE = re.compile(r"[가-힯]")
@@ -120,6 +140,13 @@ def sanitize_xml_id(value: str) -> str:
     if not re.match(r"[A-Za-z_]", value):
         value = "id_" + value
     return value
+
+
+def inside_anchor(text: str, pos: int) -> bool:
+    segment = text[max(0, pos - 2000) : pos]
+    return len(re.findall(r"<a\b", segment, re.I)) > len(
+        re.findall(r"</a\s*>", segment, re.I)
+    )
 
 
 def script_stats(text: str) -> Dict[str, int]:
@@ -932,10 +959,18 @@ def ncx_title_map(entries: Sequence[Dict[str, object]]) -> Dict[str, str]:
 
 PROFILE_PREFIXES = {
     "open": ("PKG-", "OPF-", "NAV-", "NCX-", "XML-", "XHTML-", "ENC-", "RESOURCE-"),
-    "footnote": ("NOTE-", "CSS-", "XHTML-NS", "LINK-DANGLING", "ID-DUPLICATE", "OPF-VERSION"),
+    "footnote": (
+        "NOTE-",
+        "CSS-",
+        "XHTML-NS",
+        "LINK-DANGLING",
+        "ID-DUPLICATE",
+        "OPF-VERSION",
+        "PAGE-",
+    ),
     "encoding": ("ENC-", "XML-ENTITY", "XML-PARSE"),
     "toc": ("NAV-", "NCX-", "OPF-SPINE", "LINK-DANGLING", "ID-DUPLICATE"),
-    "layout": ("CSS-", "RESOURCE-", "LINK-", "OPF-METADATA"),
+    "layout": ("CSS-", "RESOURCE-", "LINK-", "OPF-METADATA", "PAGE-"),
 }
 
 PROFILE_LABELS = {
@@ -959,6 +994,11 @@ class Analyzer:
             "private_notes": 0,
             "noterefs": 0,
             "footnotes": 0,
+            "endnote_links": 0,
+            "endnote_paragraphs": 0,
+            "note_icons": 0,
+            "inline_notes": 0,
+            "ad_pages": 0,
         }
         self._noteref_targets: set = set()
         self._footnote_ids: List[Tuple[str, str]] = []
@@ -996,6 +1036,9 @@ class Analyzer:
         self._check_package()
         self._check_opf()
         self._check_docs()
+        self._check_numbered_notes()
+        self._check_note_icons()
+        self._check_ads()
         self._check_css()
         self._check_orphans()
 
@@ -1534,6 +1577,160 @@ class Analyzer:
             if dominant in ("zh", "ja", "ko"):
                 book.metadata["_dominant_script"] = dominant
 
+    def _check_numbered_notes(self) -> None:
+        sections = {}
+        note_positions = set()
+        note_total = 0
+        for doc in self.book.ordered_docs():
+            heading = None
+            for match in NOTE_HEADING_RE.finditer(doc.text):
+                heading = match
+            if heading is None:
+                continue
+            notes = {}
+            for match in NOTE_P_RE.finditer(doc.text, heading.end()):
+                lead = NOTE_LEAD_RE.match(match.group(2))
+                if not lead:
+                    continue
+                number = int(lead.group(2))
+                notes[number] = notes.get(number, 0) + 1
+                note_total += 1
+                note_positions.add((doc.rel, match.start(2) + lead.start()))
+            if notes:
+                sections[doc.rel] = notes
+
+        if not sections:
+            return
+
+        body_links = 0
+        broken = 0
+        matched = 0
+        files = []
+        for doc in self.book.ordered_docs():
+            for match in NOTE_LINK_RE.finditer(doc.text):
+                if (doc.rel, match.start()) in note_positions:
+                    continue
+                attrs = parse_attrs(match.group(1))
+                if "noteref" in attrs.get("epub:type", ""):
+                    continue
+                body_links += 1
+                href = attrs.get("href", "")
+                if "filepos" not in href:
+                    continue
+                broken += 1
+                number = int(match.group(2))
+                if any(number in notes for notes in sections.values()):
+                    matched += 1
+                if doc.rel not in files:
+                    files.append(doc.rel)
+
+        self.counts["endnote_links"] = body_links
+        self.counts["endnote_paragraphs"] = note_total
+        if broken:
+            self._issue(
+                "NOTE-NUMBERED-TOP",
+                "warning",
+                "数字编号注释仍指向章节顶部，没有指向具体注释段落。",
+                file=files[0] if files else "",
+                repair="endnotes",
+                evidence="%d/%d 条可匹配注释段落" % (matched, broken),
+                count=broken,
+            )
+
+    def _check_note_icons(self) -> None:
+        icon_total = 0
+        list_total = 0
+        unmapped = 0
+        files = []
+        for doc in self.book.ordered_docs():
+            icons = [
+                match
+                for match in SUP_ICON_RE.finditer(doc.text)
+                if not inside_anchor(doc.text, match.start())
+            ]
+            lists = list(OL_NOTE_RE.finditer(doc.text))
+            if not icons and not lists:
+                continue
+            if icons:
+                counted_lists = lists
+            else:
+                counted_lists = [
+                    match
+                    for match in lists
+                    if "epub:type" in match.group(2)
+                    and "footnote" in match.group(2)
+                ]
+            icon_total += len(icons)
+            list_total += len(counted_lists)
+            if icons and doc.rel not in files:
+                files.append(doc.rel)
+            if icons and len(icons) != len(lists):
+                unmapped += 1
+
+        self.counts["note_icons"] = icon_total
+        self.counts["inline_notes"] = list_total
+        if icon_total:
+            self._issue(
+                "NOTE-ICON-IMAGE",
+                "warning",
+                "“注”是独立的 <sup><img> 图片，没有链接；点击会打开图片而不是注释。",
+                file=files[0] if files else "",
+                repair="note-icons",
+                evidence="%d 个注图标 / %d 个内联注释" % (icon_total, list_total),
+                count=icon_total,
+            )
+        if unmapped:
+            self._issue(
+                "NOTE-ICON-UNMAPPED",
+                "warning",
+                "注图标与内联注释数量不一致，脚本不会强行映射。",
+                file=files[0] if files else "",
+                count=unmapped,
+            )
+
+    def _check_ads(self) -> None:
+        ad_files = []
+        normalized = []
+        keywords = ("微信公众号", "公众号")
+        calls = ("QQ", "书单", "电子书下载", "关注")
+        for doc in self.book.ordered_docs():
+            text = doc.text
+            if len(text) <= 5000 and any(k in text for k in keywords) and any(
+                c in text for c in calls
+            ):
+                ad_files.append(doc.rel)
+                self._issue(
+                    "PAGE-AD",
+                    "warning",
+                    "页面内容像广告/公众号导流页。",
+                    file=doc.rel,
+                    repair="remove-pages",
+                    evidence=doc.title or strip_tags(text)[:80],
+                )
+            plain = strip_tags(text)
+            if len(plain) >= 50:
+                normalized.append((doc.rel, plain))
+
+        self.counts["ad_pages"] = len(ad_files)
+
+        for index, (rel, plain) in enumerate(normalized):
+            for other_rel, other_plain in normalized[:index]:
+                tolerance = max(30, int(len(plain) * 0.03))
+                if (
+                    abs(len(plain) - len(other_plain)) <= tolerance
+                    and plain[:80] == other_plain[:80]
+                    and plain[-80:] == other_plain[-80:]
+                ):
+                    self._issue(
+                        "PAGE-DUPLICATE",
+                        "info",
+                        "两个页面内容几乎相同，可能是重复页。",
+                        file=rel,
+                        evidence=other_rel,
+                        repair="remove-pages",
+                    )
+                    break
+
     def _check_orphans(self) -> None:
         footnote_ids = set(self._footnote_ids)
         for rel, item_id in footnote_ids:
@@ -1631,6 +1828,8 @@ class Analyzer:
             return "layout"
         if any(code.startswith("NOTE-") for code in self.issues):
             return "footnote"
+        if any(code.startswith("PAGE-") for code in self.issues):
+            return "layout"
         return "deep"
 
     def visible_findings(self, profile: str) -> List[Finding]:
@@ -1690,6 +1889,11 @@ class Report:
             "private_notes": counts["private_notes"],
             "noterefs": counts["noterefs"],
             "footnotes": counts["footnotes"],
+            "endnote_links": counts.get("endnote_links", 0),
+            "endnote_paragraphs": counts.get("endnote_paragraphs", 0),
+            "note_icons": counts.get("note_icons", 0),
+            "inline_notes": counts.get("inline_notes", 0),
+            "ad_pages": counts.get("ad_pages", 0),
             "errors": self.errors,
             "warnings": self.warnings,
             "infos": self.infos,
@@ -1724,6 +1928,18 @@ class Report:
             "- 注释：私有属性 %s / noteref %s / footnote %s"
             % (stats["private_notes"], stats["noterefs"], stats["footnotes"])
         )
+        if stats["endnote_links"] or stats["endnote_paragraphs"]:
+            lines.append(
+                "- 编号注释：%s 条链接 / %s 个注释段落"
+                % (stats["endnote_links"], stats["endnote_paragraphs"])
+            )
+        if stats["note_icons"] or stats["inline_notes"]:
+            lines.append(
+                "- 内联注释：%s 个 / 注图标 %s 个"
+                % (stats["inline_notes"], stats["note_icons"])
+            )
+        if stats["ad_pages"]:
+            lines.append("- 疑似广告页：%s 个" % stats["ad_pages"])
         lines.append(
             "- 剖面：%s（%s）"
             % (stats["profile_label"], stats["profile"])

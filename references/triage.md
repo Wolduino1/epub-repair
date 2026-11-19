@@ -31,7 +31,10 @@ usually means calibre; an OPF `generator` meta often names the producer.
 |---|---|---|
 | “打不开”“导入失败”“阅读器闪退” | `open` | Packaging/structure first |
 | “点了没反应”“注按钮没用”“看不到注释” | `footnote` | Private attributes or broken noterefs |
+| “数字注释跳回章首”“[3] 点了没用” | `footnote` | Numbered links all point at `filepos…` |
+| “注字打开是一张图片”“注不是链接” | `footnote` | `<sup><img>` icon with no anchor |
 | “弹出一个黑框”“悬停黑块” | `footnote` | CSS tooltip rule |
+| “有一页广告”“公众号页” | `layout` | `PAGE-AD` / duplicate page |
 | “乱码”“方框”“缺字” | `encoding` | Charset or entity problem |
 | “目录点不进去”“跳转错位” | `toc` | nav/NCX/spine/anchors |
 | “排版乱了”“图片不显示” | `layout` | CSS/resources/case paths |
@@ -48,6 +51,9 @@ Screenshots answer “what does the reader do?”, not “what is in the file?�
 | What you see | Likely meaning |
 |---|---|
 | A black circle with “注”, tap does nothing | Empty span with a background image; note text is in a private attribute |
+| A “注” icon opens the image viewer | `<sup><img>` with no anchor |
+| Tapping `[3]` lands at the chapter start | All `[n]` links share one `filepos…` target |
+| A “注” icon is rendered as text but not clickable | Image marker already replaced; check the note target |
 | A black rectangle on hover/tap | CSS `content:attr(...)` + black background |
 | A native popup with the note text | Footnotes already work; the issue is elsewhere |
 | A popup with “前往脚注 →” | The reader supports standard `noteref` + `aside` |

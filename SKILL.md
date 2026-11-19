@@ -1,7 +1,7 @@
 ---
 name: epub-repair
-description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), black hover boxes, dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, and broken packaging. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
-version: 1.0.0
+description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, and broken packaging. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
+version: 1.1.0
 compatibility: Python 3.9+ standard library only. EPUBCheck is optional; setup_epubcheck.py detects macOS/Windows/Linux and installs only with user consent.
 ---
 
@@ -112,6 +112,8 @@ This writes `book（修复版）.epub` next to the input and runs the `safe` set
 | Fix group | What it does | Default |
 |---|---|---|
 | `footnotes` | private note attributes → EPUB3 `noteref` + `aside` | ✅ |
+| `endnotes` | numbered `[n]` links that point at a chapter top → per-note asides, including cross-file note sections | ✅ (only when numbers map unambiguously) |
+| `note-icons` | standalone `<sup><img>` “注” icons → links to the matching inline note | ✅ (only when icon/list counts match) |
 | `epub3` | minimal OPF 2.0 → 3.0, `dcterms:modified`, `cover-image`, legacy `opf:` attrs | ✅ |
 | `nav` | generate a nav document from NCX or spine when missing/broken | ✅ |
 | `css` | remove dead tooltip/black-box rules, add note typography | ✅ |
@@ -130,9 +132,14 @@ Useful flags:
 --fix footnotes,epub3     # run only selected groups
 --fix all                 # include metadata fills
 --notes-title "本节注释"   # override the notes heading
+--remove-pages "ad.html"  # explicitly drop an ad/extra page from manifest+spine
 -o path/to/fixed.epub     # choose the output path
 --force                   # allow overwriting the output (ask first)
 ```
+
+`--remove-pages` takes comma-separated hrefs, for example
+`--remove-pages "33 - 副本.html,33.html"`. Only use it for pages the user has
+agreed to remove; it deletes the manifest/spine entry and the file.
 
 The repair is idempotent: running it on an already-fixed book reports “无需修复”
 and does not create a new file.
@@ -259,6 +266,11 @@ re-run the same repair blindly.
 | Code | Meaning | Auto-fix |
 |---|---|---|
 | `NOTE-PRIVATE` | notes only in private attributes | `footnotes` |
+| `NOTE-NUMBERED-TOP` | numbered `[n]` links point at the chapter top | `endnotes` |
+| `NOTE-ICON-IMAGE` | “注” is a standalone `<sup><img>` with no link | `note-icons` |
+| `NOTE-ICON-UNMAPPED` | icon/list counts differ; mapping would be guesswork | report only |
+| `PAGE-AD` | a short page looks like a WeChat/ad page | `--remove-pages` |
+| `PAGE-DUPLICATE` | two pages have nearly identical content | `--remove-pages` |
 | `NOTE-NOTEREF-DANGLING` | noteref points to a missing file/anchor | report only |
 | `NOTE-ORPHAN` | a footnote is never referenced | report only |
 | `NOTE-NOTEREF-TARGET` | noteref points at an element that is not a footnote | report only |
@@ -292,6 +304,22 @@ across two files cannot rely on cross-file popups in every reader. See
 `references/footnote-repair.md` for the exact markup, numbering rationale, and
 reader matrix.
 
+Two other layouts are common in Chinese trade e-books:
+
+- **Numbered endnotes**: body links look like `<a href="#filepos123"><span>[3]</span></a>`
+  and all point at the chapter top; the real notes are paragraphs after a
+  “注释” heading, each starting with its own `[n]` link. `endnotes` adds an id to
+  each note paragraph, converts it to an `<aside epub:type="footnote">`, and
+  rewrites the body link to the matching note. Chapters split across files and
+  note numbers that repeat in a later chapter are handled by choosing the note
+  section that covers the most numbers for that body file.
+- **Inline `<sup><img>` “注” icons**: each icon is an image with no link, and the
+  matching note is one of the single-item `<ol>` lists nearby. `note-icons` maps
+  them in document order and only when the icon/list counts match.
+
+See `references/numbered-endnotes.md` for the exact patterns, the coverage-based
+mapping rule, and the ad-page removal workflow.
+
 ## Reporting template
 
 Use a short, concrete structure:
@@ -321,6 +349,13 @@ Apple Books / 掌阅各测一处；失败时把截图发回。
 - Missing images/fonts are **reported, not fabricated**.
 - Notes in a separate endnotes file with no links are reported; relinking them
   requires content-level judgement.
+- `endnotes` only converts a body link when its number has a note paragraph in
+  the note section that covers that body file. Partial mappings are logged, not
+  forced.
+- `note-icons` maps `<sup><img>` icons to single-item `<ol>` notes in document
+  order, and only when the counts are equal. A mismatch is reported.
+- `--remove-pages` is explicit. The skill flags ad-like pages (`PAGE-AD`) but
+  does not delete them until the user agrees and passes their hrefs.
 - `--fix all` fills missing metadata from the filename, detected language, and a
   fresh UUID. Review those values with the user.
 - EPUB2 → 3 upgrade is minimal by design: manifest order, spine order, original
@@ -340,6 +375,7 @@ scripts/epubcheck_runner.py  local EPUBCheck detection and JSON summary
 scripts/setup_epubcheck.py   OS detection + guided/automatic EPUBCheck install
 references/triage.md         intake wording and symptom → profile mapping
 references/footnote-repair.md
+references/numbered-endnotes.md
 references/epub3-upgrade.md
 references/reader-compatibility.md
 references/epubcheck-setup.md

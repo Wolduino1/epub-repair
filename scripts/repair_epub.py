@@ -26,6 +26,7 @@ import sys
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import defaultdict
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -34,6 +35,8 @@ import epub_lib as L  # noqa: E402
 
 ALL_FIXES = [
     "footnotes",
+    "endnotes",
+    "note-icons",
     "epub3",
     "nav",
     "css",
@@ -47,6 +50,8 @@ ALL_FIXES = [
 ]
 SAFE_FIXES = [
     "footnotes",
+    "endnotes",
+    "note-icons",
     "epub3",
     "nav",
     "css",
@@ -443,6 +448,486 @@ def fix_footnotes(book: L.EpubBook, log, notes_title: str = "") -> list:
     if total:
         book.reload_docs()
     return docs_with_notes
+
+
+# --- numbered endnotes and inline note icons --------------------------------
+
+NOTE_HEADING_RE = re.compile(r">\s*注释\s*<")
+NOTE_P_RE = re.compile(r"<p\b([^>]*)>(.*?)</p\s*>", re.S | re.I)
+NOTE_LEAD_RE = re.compile(
+    r"^\s*(?:<a\b[^>]*>\s*</a>\s*)*"
+    r"<a\b([^>]*)>\s*<span\b[^>]*>\s*\[(\d+)\]\s*</span>\s*</a>",
+    re.S | re.I,
+)
+NOTE_LINK_RE = re.compile(
+    r"<a\b([^>]*)>\s*<span\b[^>]*>\s*\[(\d+)\]\s*</span>\s*</a>",
+    re.S | re.I,
+)
+OL_NOTE_RE = re.compile(
+    r"<ol\b([^>]*)>\s*<li\b([^>]*)>(.*?)</li\s*>\s*</ol\s*>",
+    re.S | re.I,
+)
+SUP_ICON_RE = re.compile(
+    r"<sup\b([^>]*)>\s*<small\b[^>]*>\s*<img\b([^>]*?)/?>\s*</small>\s*</sup\s*>",
+    re.S | re.I,
+)
+
+
+def _link_inner(fragment: str) -> str:
+    inner = re.sub(r"^<a\b[^>]*>", "", fragment, count=1, flags=re.I)
+    inner = re.sub(r"</a\s*>$", "", inner, flags=re.I)
+    return inner.strip()
+
+
+def _build_tag(tag, attrs_text, remove=(), add=None, class_add=""):
+    """Rebuild an opening tag, preserving unknown attributes."""
+    attrs = L.parse_attrs(attrs_text)
+    parts = []
+    classes = attrs.get("class", "").split()
+    if class_add and class_add not in classes:
+        classes.insert(0, class_add)
+    if classes:
+        parts.append('class="%s"' % " ".join(classes))
+    for key, value in attrs.items():
+        if key in ("class", "id", "epub:type", "role") or key in remove:
+            continue
+        parts.append('%s="%s"' % (key, value))
+    if add:
+        for key, value in add.items():
+            parts.append('%s="%s"' % (key, value))
+    return "<%s%s>" % (tag, (" " + " ".join(parts)) if parts else "")
+
+
+def _inside_anchor(text: str, pos: int) -> bool:
+    segment = text[max(0, pos - 2000) : pos]
+    return len(re.findall(r"<a\b", segment, re.I)) > len(
+        re.findall(r"</a\s*>", segment, re.I)
+    )
+
+
+def _collect_note_sections(book: L.EpubBook):
+    """Return {file: {number: [note paragraph records]}} for '注释' sections."""
+    sections = {}
+    for doc in book.ordered_docs():
+        heading = None
+        for match in NOTE_HEADING_RE.finditer(doc.text):
+            heading = match
+        if heading is None:
+            continue
+        notes = {}
+        for match in NOTE_P_RE.finditer(doc.text, heading.end()):
+            lead = NOTE_LEAD_RE.match(match.group(2))
+            if not lead:
+                continue
+            number = int(lead.group(2))
+            notes.setdefault(number, []).append(
+                {
+                    "file": doc.rel,
+                    "number": number,
+                    "start": match.start(),
+                    "open_end": match.start(2),
+                    "close_start": match.end(2),
+                    "end": match.end(),
+                    "p_attrs": match.group(1),
+                    "inner": match.group(2),
+                    "lead_start": match.start(2) + lead.start(),
+                    "lead_end": match.start(2) + lead.end(),
+                }
+            )
+        if notes:
+            sections[doc.rel] = notes
+    return sections
+
+
+def _collect_body_links(book: L.EpubBook, sections):
+    note_positions = set()
+    for notes in sections.values():
+        for items in notes.values():
+            for item in items:
+                note_positions.add((item["file"], item["lead_start"]))
+
+    by_file = {}
+    for doc in book.ordered_docs():
+        links = []
+        for match in NOTE_LINK_RE.finditer(doc.text):
+            if (doc.rel, match.start()) in note_positions:
+                continue
+            attrs = L.parse_attrs(match.group(1))
+            href = attrs.get("href", "")
+            if "filepos" not in href:
+                continue
+            if "noteref" in attrs.get("epub:type", ""):
+                continue
+            links.append(
+                {
+                    "file": doc.rel,
+                    "number": int(match.group(2)),
+                    "start": match.start(),
+                    "end": match.end(),
+                    "href": href,
+                    "attrs": attrs,
+                }
+            )
+        if links:
+            by_file[doc.rel] = links
+    return by_file
+
+
+def _spine_index(book: L.EpubBook):
+    id_to_href = {str(item.get("id")): str(item.get("href")) for item in book.manifest}
+    index = {}
+    for position, idref in enumerate(book.spine):
+        href = id_to_href.get(idref)
+        if not href:
+            continue
+        resolved = book.resolve(book.opf_path, href)
+        if resolved:
+            index[resolved[0]] = position
+    return index
+
+
+def _choose_note_file(body_file, links, sections, spine_index):
+    numbers = [link["number"] for link in links]
+    best = None
+    for note_file, notes in sections.items():
+        coverage = sum(1 for number in numbers if number in notes)
+        if not coverage:
+            continue
+        same_file = 1 if note_file == body_file else 0
+        after = 1 if spine_index.get(note_file, 10**6) >= spine_index.get(body_file, 10**6) else 0
+        distance = abs(
+            spine_index.get(note_file, 10**6) - spine_index.get(body_file, 10**6)
+        )
+        score = (coverage, same_file, after, -distance)
+        if best is None or score > best[0]:
+            best = (score, note_file)
+    return best[1] if best else ""
+
+
+def fix_endnotes(book: L.EpubBook, log) -> list:
+    """Turn numbered [n] links that point at a chapter top into real note links.
+
+    The source pattern looks like:
+
+        <p>...<a href="#filepos11458"><span>[3]</span></a></p>
+        ...
+        <p class="..."><a href="#filepos11458"><span>[3]</span></a>NOTE TEXT</p>
+
+    The note paragraphs live after a "注释" heading and are identified by a
+    leading [n] link. We match body links to note paragraphs by number, choosing
+    the note section that covers the most numbers for that body file (this
+    handles chapters split across files, and chapters whose note numbers repeat
+    in a later chapter).
+    """
+    sections = _collect_note_sections(book)
+    if not sections:
+        return []
+    links_by_file = _collect_body_links(book, sections)
+    if not links_by_file:
+        return []
+    spine_index = _spine_index(book)
+
+    mapped = defaultdict(list)
+    matched = 0
+    for body_file, links in links_by_file.items():
+        note_file = _choose_note_file(body_file, links, sections, spine_index)
+        if not note_file:
+            log_add(log, "[endnotes] %s：找不到对应的注释区" % body_file)
+            continue
+        notes = sections[note_file]
+        coverage = sum(1 for link in links if link["number"] in notes)
+        if coverage < len(links):
+            log_add(
+                log,
+                "[endnotes] %s：%d/%d 条能匹配到 %s 的注释，其余保留"
+                % (body_file, coverage, len(links), note_file),
+            )
+        for link in links:
+            candidates = notes.get(link["number"], [])
+            if not candidates:
+                continue
+            if len(candidates) > 1:
+                log_add(
+                    log,
+                    "[endnotes] %s：编号 %d 有多个注释段落，取第一个"
+                    % (note_file, link["number"]),
+                )
+            note = candidates[0]
+            mapped[id(note)].append((body_file, link))
+            matched += 1
+
+    if not matched:
+        return []
+
+    used_ids = set()
+    used_refs = set()
+    for note_file, notes in sections.items():
+        for number, candidates in notes.items():
+            for note in candidates:
+                attrs = L.parse_attrs(note["p_attrs"])
+                existing = attrs.get("id", "")
+                if existing and existing not in used_ids:
+                    note_id = existing
+                else:
+                    stem = L.sanitize_xml_id(
+                        posixpath.splitext(posixpath.basename(note_file))[0]
+                    )
+                    base = "en_%s_%d" % (stem, number)
+                    note_id = base
+                    suffix = 2
+                    while note_id in used_ids:
+                        note_id = "%s_%d" % (base, suffix)
+                        suffix += 1
+                used_ids.add(note_id)
+                note["id"] = note_id
+                refs = mapped.get(id(note), [])
+                for body_file, link in refs:
+                    stem = L.sanitize_xml_id(
+                        posixpath.splitext(posixpath.basename(body_file))[0]
+                    )
+                    base = "enref_%s_%d" % (stem, link["number"])
+                    ref_id = base
+                    suffix = 2
+                    while ref_id in used_refs:
+                        ref_id = "%s_%d" % (base, suffix)
+                        suffix += 1
+                    used_refs.add(ref_id)
+                    link["ref_id"] = ref_id
+                    link["target_file"] = note_file
+                    link["target_id"] = note_id
+                note["refs"] = refs
+
+    edits = defaultdict(list)
+    changed_files = set()
+    for note_file, notes in sections.items():
+        text = book.docs[note_file].text
+        for number, candidates in notes.items():
+            for note in candidates:
+                refs = note.get("refs") or []
+                new_open = _build_tag(
+                    "aside",
+                    note["p_attrs"],
+                    remove=("class", "id", "epub:type", "role"),
+                    add={
+                        "id": note["id"],
+                        "epub:type": "footnote",
+                        "role": "doc-footnote",
+                    },
+                    class_add="footnote",
+                )
+                edits[note_file].append((note["start"], note["open_end"], new_open))
+                edits[note_file].append((note["close_start"], note["end"], "</aside>"))
+                if refs:
+                    body_file, link = refs[0]
+                    href = rel_href(note_file, body_file, link["ref_id"])
+                    inner = _link_inner(text[note["lead_start"] : note["lead_end"]])
+                    new_link = '<a class="fn-num" href="%s">%s</a>' % (
+                        L.escape_attr(href),
+                        inner,
+                    )
+                    edits[note_file].append(
+                        (note["lead_start"], note["lead_end"], new_link)
+                    )
+                changed_files.add(note_file)
+
+    for body_file, links in links_by_file.items():
+        text = book.docs[body_file].text
+        for link in links:
+            ref_id = link.get("ref_id")
+            target_file = link.get("target_file")
+            target_id = link.get("target_id")
+            if not ref_id or not target_file or not target_id:
+                continue
+            href = rel_href(body_file, target_file, target_id)
+            inner = _link_inner(text[link["start"] : link["end"]])
+            if "<sup" not in inner.lower():
+                inner = "<sup>%s</sup>" % inner
+            new_link = (
+                '<a class="noteref" epub:type="noteref" role="doc-noteref" '
+                'href="%s" id="%s">%s</a>'
+                % (L.escape_attr(href), ref_id, inner)
+            )
+            edits[body_file].append((link["start"], link["end"], new_link))
+            changed_files.add(body_file)
+
+    for rel in sorted(changed_files):
+        text = book.docs[rel].text
+        for start, end, replacement in sorted(edits[rel], reverse=True):
+            text = text[:start] + replacement + text[end:]
+        book.write_text(rel, text)
+    book.reload_docs()
+    log_add(
+        log,
+        "[endnotes] 编号注释 %d 条已重定向；共处理 %d 个注释段落"
+        % (matched, sum(len(items) for items in sections.values())),
+    )
+    return sorted(changed_files)
+
+
+def fix_note_icons(book: L.EpubBook, log) -> list:
+    """Turn standalone <sup><img> '注' icons into links to inline notes.
+
+    This source layout puts each inline note in a single-item <ol> and a
+    matching <sup><img> marker in the text. The counts match in every affected
+    document, so we map them in document order and refuse to guess when the
+    counts differ.
+    """
+    changed = []
+    for doc in book.ordered_docs():
+        text = doc.text
+        lists = list(OL_NOTE_RE.finditer(text))
+        icons = [
+            match
+            for match in SUP_ICON_RE.finditer(text)
+            if not _inside_anchor(text, match.start())
+        ]
+        # No icons means either this file never had them, or it is already
+        # repaired. Do not treat ordinary TOC/nav lists as inline notes.
+        if not icons:
+            continue
+        if len(lists) != len(icons):
+            log_add(
+                log,
+                "[note-icons] %s：内联注释 %d 个、注图标 %d 个，数量不一致，跳过"
+                % (doc.rel, len(lists), len(icons)),
+            )
+            continue
+
+        stem = L.sanitize_xml_id(
+            posixpath.splitext(posixpath.basename(doc.rel))[0]
+        )
+        edits = []
+        for index, (note_list, icon) in enumerate(zip(lists, icons), 1):
+            li_start = text.find("<li", note_list.start(), note_list.end())
+            if li_start == -1:
+                continue
+            li_end = text.find(">", li_start)
+            if li_end == -1:
+                continue
+            li_end += 1
+            attrs_text = text[li_start + 3 : li_end - 1]
+            attrs = L.parse_attrs(attrs_text)
+            existing = attrs.get("id", "")
+            note_id = existing or "in_%s_%d" % (stem, index)
+            new_li = _build_tag(
+                "li",
+                attrs_text,
+                remove=("class", "id", "epub:type", "role"),
+                add={
+                    "id": note_id,
+                    "epub:type": "footnote",
+                    "role": "doc-footnote",
+                },
+                class_add="footnote",
+            )
+            ref_id = "inref_%s_%d" % (stem, index)
+            new_icon = (
+                '<a class="noteref" epub:type="noteref" role="doc-noteref" '
+                'href="#%s" id="%s"><sup>注</sup></a>' % (note_id, ref_id)
+            )
+            edits.append((li_start, li_end, new_li))
+            edits.append((icon.start(), icon.end(), new_icon))
+
+        for start, end, replacement in sorted(edits, reverse=True):
+            text = text[:start] + replacement + text[end:]
+        book.write_text(doc.rel, text)
+        changed.append(doc.rel)
+        log_add(
+            log,
+            "[note-icons] %s：%d 个“注”图标改为内联注释链接"
+            % (doc.rel, len(icons)),
+        )
+    if changed:
+        book.reload_docs()
+    return changed
+
+
+def remove_pages(book: L.EpubBook, pages, log) -> list:
+    """Remove explicitly named manifest/spine pages (for example an ad page)."""
+    if not pages:
+        return []
+    opf = book.opf_text
+    removed = []
+    for page in pages:
+        href = page.strip().replace("\\", "/")
+        if not href:
+            continue
+        resolved = book.resolve(book.opf_path, href)
+        target = resolved[0] if resolved else href
+        ids = [
+            str(item.get("id"))
+            for item in book.manifest
+            if str(item.get("href")) == href
+        ]
+        if not ids:
+            actual = book.lower_map.get(target.lower()) or book.lower_map.get(
+                href.lower()
+            )
+            if actual:
+                target = actual
+                ids = [
+                    str(item.get("id"))
+                    for item in book.manifest
+                    if str(item.get("href")) == actual
+                ]
+        for item_id in ids:
+            opf = re.sub(
+                r'<item\b[^>]*\bid\s*=\s*"%s"[^>]*?/>' % re.escape(item_id),
+                "",
+                opf,
+                flags=re.I,
+            )
+            opf = re.sub(
+                r'<itemref\b[^>]*\bidref\s*=\s*"%s"[^>]*?/>' % re.escape(item_id),
+                "",
+                opf,
+                flags=re.I,
+            )
+        if book.exists(target):
+            os.remove(book.full_path(target))
+            book.file_set.discard(target)
+            book.lower_map.pop(target.lower(), None)
+            removed.append(target)
+        for doc in list(book.docs.values()):
+            if href in doc.text:
+                new_text = re.sub(
+                    r'<a\b[^>]*href\s*=\s*"%s"[^>]*>(.*?)</a\s*>'
+                    % re.escape(href),
+                    r"\1",
+                    doc.text,
+                    flags=re.S | re.I,
+                )
+                if new_text != doc.text:
+                    book.write_text(doc.rel, new_text)
+
+    if opf != book.opf_text:
+        book.write_text(book.opf_path, opf)
+        book._parse_opf()
+
+    for item in book.manifest_by_type("application/x-dtbncx+xml"):
+        resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+        if not resolved or not book.exists(resolved[0]):
+            continue
+        ncx = book.read_text(resolved[0])
+        original = ncx
+        for page in pages:
+            href = page.strip().replace("\\", "/")
+            if not href:
+                continue
+            ncx = re.sub(
+                r"<navPoint\b[^>]*>.*?<content\b[^>]*src\s*=\s*\"%s(?:#[^\"]*)?\"[^>]*/>.*?</navPoint>"
+                % re.escape(href),
+                "",
+                ncx,
+                flags=re.S | re.I,
+            )
+        if ncx != original:
+            book.write_text(resolved[0], ncx)
+
+    book.reload_docs()
+    if removed:
+        log_add(log, "[remove-pages] 删除 %d 个页面：%s" % (len(removed), ", ".join(removed)))
+    return removed
 
 
 def ensure_epub_namespace(book: L.EpubBook, log) -> int:
@@ -1244,6 +1729,11 @@ def main(argv=None) -> int:
         help="safe（默认）、all，或逗号分隔的修复项：%s" % ", ".join(ALL_FIXES),
     )
     parser.add_argument("--notes-title", default="", help="注释区标题，如“本节注释”")
+    parser.add_argument(
+        "--remove-pages",
+        default="",
+        help="逗号分隔的页面 href，显式从 manifest/spine 删除（例如广告页）",
+    )
     parser.add_argument("--dry-run", action="store_true", help="只报告将改什么，不写文件")
     parser.add_argument("--force", action="store_true", help="允许覆盖已存在的输出文件")
     parser.add_argument("--verbose", action="store_true", help="打印每条改动")
@@ -1258,6 +1748,10 @@ def main(argv=None) -> int:
     # and an EPUB3 package; asking for footnotes alone should still produce a
     # usable book rather than invalid semantics.
     if "footnotes" in fixes:
+        fixes.update({"epub3", "nav"})
+    if "endnotes" in fixes:
+        fixes.update({"epub3", "nav"})
+    if "note-icons" in fixes:
         fixes.update({"epub3", "nav"})
     output_path = os.path.abspath(args.output or default_output(args.epub))
     input_path = os.path.abspath(args.epub)
@@ -1298,8 +1792,19 @@ def main(argv=None) -> int:
             fix_entities(book, log)
         if "resources" in fixes:
             fix_resources(book, log)
+        if args.remove_pages:
+            remove_pages(
+                book,
+                [part.strip() for part in args.remove_pages.split(",") if part.strip()],
+                log,
+            )
         if "footnotes" in fixes:
-            docs_with_notes = fix_footnotes(book, log, args.notes_title)
+            docs_with_notes += fix_footnotes(book, log, args.notes_title)
+        if "endnotes" in fixes:
+            docs_with_notes += fix_endnotes(book, log)
+        if "note-icons" in fixes:
+            docs_with_notes += fix_note_icons(book, log)
+        docs_with_notes = sorted(set(docs_with_notes))
         if "epub3" in fixes or "nav" in fixes:
             ensure_epub_namespace(book, log)
         if "epub3" in fixes:
@@ -1318,24 +1823,26 @@ def main(argv=None) -> int:
         after = L.Analyzer(book)
         after_counts = dict(after.counts)
 
+        def _counts_line(label, counts):
+            return (
+                "%s：私有注释 %d / 编号注释 %d / 内联注释 %d / 注图标 %d / "
+                "广告页 %d / noteref %d / footnote %d"
+                % (
+                    label,
+                    counts.get("private_notes", 0),
+                    counts.get("endnote_links", 0),
+                    counts.get("inline_notes", 0),
+                    counts.get("note_icons", 0),
+                    counts.get("ad_pages", 0),
+                    counts.get("noterefs", 0),
+                    counts.get("footnotes", 0),
+                )
+            )
+
         print("# EPUB 修复：%s" % os.path.basename(input_path))
         print("")
-        print(
-            "修复前：私有注释 %d / noteref %d / footnote %d"
-            % (
-                before_counts["private_notes"],
-                before_counts["noterefs"],
-                before_counts["footnotes"],
-            )
-        )
-        print(
-            "修复后：私有注释 %d / noteref %d / footnote %d"
-            % (
-                after_counts["private_notes"],
-                after_counts["noterefs"],
-                after_counts["footnotes"],
-            )
-        )
+        print(_counts_line("修复前", before_counts))
+        print(_counts_line("修复后", after_counts))
         print("")
         if log:
             print("## 改动")

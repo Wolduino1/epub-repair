@@ -61,6 +61,11 @@ def main(argv=None) -> int:
             "noterefs": analyzer.counts["noterefs"],
             "footnotes": analyzer.counts["footnotes"],
             "private_notes": analyzer.counts["private_notes"],
+            "endnote_links": analyzer.counts.get("endnote_links", 0),
+            "endnote_paragraphs": analyzer.counts.get("endnote_paragraphs", 0),
+            "note_icons": analyzer.counts.get("note_icons", 0),
+            "inline_notes": analyzer.counts.get("inline_notes", 0),
+            "ad_pages": analyzer.counts.get("ad_pages", 0),
         }
         if args.require_epub3 and not (book.version or "").startswith("3"):
             findings.append(
