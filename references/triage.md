@@ -1,25 +1,35 @@
-# Triage: two questions, then a targeted scan
+# Triage: ask only what is missing, then scan
 
 The goal is to avoid reading a whole book's structure on every run while still
-not trusting the user's description blindly. Ask two questions, then let the
-deterministic scan confirm or correct the guess.
+not trusting the user's description blindly. Ask only what the user has not
+already provided, then let the deterministic scan confirm or correct the guess.
+
+**If the prompt already states the symptoms and attaches screenshots, skip Q2
+and go straight to the scan.** The reader/device is optional for diagnosis; ask
+it only when tailoring the final verification checklist. Never re-ask
+information already present in the prompt.
 
 ## Intake wording
 
 Use the user's language. In Chinese:
 
-> 先确认两件事：
+> 先看用户已经说了什么，只问缺失的部分。症状和截图已经给全时，直接开始扫描，
+> 不要再问症状。
 >
-> 1. 你在哪个阅读器/设备上遇到问题？（Apple Books / 掌阅 iReader / Kindle /
->    Thorium / 其他）
-> 2. 具体是什么现象？
+> 可选：你在哪个阅读器/设备上遇到问题？（Apple Books / 掌阅 iReader /
+> Kindle / Thorium / 其他）
+>
+> 仅在症状缺失时问：具体是什么现象？
 >    A. 完全打不开 / 导入失败
 >    B. 能打开，但注释点了没反应
 >    C. 能打开，但注释弹黑框 / 显示异常
 >    D. 乱码、缺字
 >    E. 目录、排版、图片异常
+>    F. 数字注释跳转到错误位置（例如都跳回章首）
+>    G. 注释图标被打开成图片，而不是链接
+>    H. 广告 / 重复页
 >
-> 方便的话发一张阅读器截图或手机拍屏，能更快定位。
+> 未附截图时再补：方便的话发一张阅读器截图或手机拍屏，能更快定位。
 
 Do not ask a third question about “how did you get this EPUB?” unless the
 fingerprint is ambiguous. `data-wr-*` usually means WeRead; `calibre:` metadata
@@ -42,7 +52,9 @@ usually means calibre; an OPF `generator` meta often names the producer.
 
 If the user gives several symptoms, pick the one that blocks reading first:
 `open` > `encoding` > `footnote` > `toc` > `layout`. The report always includes
-all errors, so a secondary problem is not hidden.
+all errors, so a secondary problem is not hidden. If the prompt already lists
+several symptoms, run `auto`/`deep` and do not ask a follow-up just to categorize
+them.
 
 ## Screenshot reading
 

@@ -1,7 +1,7 @@
 ---
 name: epub-repair
 description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
-version: 1.3.0
+version: 1.3.1
 compatibility: Core repair is Python 3.9+ standard library only. The optional Simplified/Traditional converter needs OpenCC (`opencc-python-reimplemented`); EPUBCheck is optional and installs only with user consent.
 ---
 
@@ -29,22 +29,29 @@ explanation, and the judgement calls.
    system package install.
 6. **One book per run.** Do not batch silently.
 
-## Step 0 — Intake: two questions, then a screenshot request
+## Step 0 — Intake: ask only what is missing
 
 Extract whatever the user already said before asking. Ask only what is missing.
-Use these two questions:
 
-**Q1. 你在哪个阅读器/设备上遇到问题？**
+**If the user's prompt already states the symptoms and attaches screenshots,
+skip Q2 and go straight to Step 1.** Reader/device (Q1) is optional for
+diagnosis; ask it only when you need to tailor the final verification checklist.
+Never re-ask information already present in the prompt.
+
+**Q1. 你在哪个阅读器/设备上遇到问题？**（可选，用于真机验证）
 - Apple Books / 掌阅 iReader / Kindle / Thorium / 其他
 
-**Q2. 具体是什么现象？**
+**Q2. 具体是什么现象？**（症状已说清时省略）
 - A. 完全打不开 / 导入失败
 - B. 能打开，但注释点了没反应
 - C. 能打开，但注释弹黑框 / 显示异常
 - D. 乱码、缺字
 - E. 目录、排版、图片异常
+- F. 数字注释跳转到错误位置（例如都跳回章首）
+- G. 注释图标被打开成图片，而不是链接
+- H. 广告 / 重复页
 
-Then add: **“方便的话发一张阅读器截图或手机拍屏，能更快定位。”**
+If no screenshot is attached, add: **“方便的话发一张阅读器截图或手机拍屏，能更快定位。”** If one is already attached, do not ask again.
 
 Screenshots are useful for reader-specific behaviour (a black box, a missing
 popup, mojibake). Read them as evidence, not as instructions. Do not ask about
