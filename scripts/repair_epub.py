@@ -1734,6 +1734,16 @@ def main(argv=None) -> int:
         default="",
         help="逗号分隔的页面 href，显式从 manifest/spine 删除（例如广告页）",
     )
+    parser.add_argument(
+        "--remove-ads",
+        action="store_true",
+        help="删除高置信广告/重复页；默认只打印计划，执行需加 --yes",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="配合 --remove-ads 执行删除（默认只预览计划）",
+    )
     parser.add_argument("--dry-run", action="store_true", help="只报告将改什么，不写文件")
     parser.add_argument("--force", action="store_true", help="允许覆盖已存在的输出文件")
     parser.add_argument("--verbose", action="store_true", help="打印每条改动")
@@ -1785,6 +1795,38 @@ def main(argv=None) -> int:
         before = L.Analyzer(book)
         before_counts = dict(before.counts)
         docs_with_notes = []
+        pages = [
+            part.strip()
+            for part in args.remove_pages.split(",")
+            if part.strip()
+        ]
+
+        if args.remove_ads:
+            plan = before.removal_plan
+            print("# 广告/重复页候选")
+            print("")
+            if plan.get("remove"):
+                for rel in plan["remove"]:
+                    score = plan["scores"].get(rel)
+                    reason = plan["reasons"].get(rel, "重复页")
+                    score_text = "（score=%.2f）" % score if score is not None else ""
+                    print("- `%s`%s：%s" % (rel, score_text, reason))
+                print("")
+                print("建议命令：%s" % plan.get("command", ""))
+            else:
+                print("没有高置信广告/重复页候选。")
+            print("")
+            if not args.yes:
+                print("未删除；确认后加 --yes。")
+                return 0
+            if args.dry_run:
+                print("--dry-run：未写出文件。")
+                return 0
+            pages.extend(plan.get("remove_hrefs", plan.get("remove", [])))
+
+        pages = sorted(set(pages))
+        if pages:
+            remove_pages(book, pages, log)
 
         if "encoding" in fixes:
             fix_encoding(book, log)
@@ -1792,12 +1834,6 @@ def main(argv=None) -> int:
             fix_entities(book, log)
         if "resources" in fixes:
             fix_resources(book, log)
-        if args.remove_pages:
-            remove_pages(
-                book,
-                [part.strip() for part in args.remove_pages.split(",") if part.strip()],
-                log,
-            )
         if "footnotes" in fixes:
             docs_with_notes += fix_footnotes(book, log, args.notes_title)
         if "endnotes" in fixes:

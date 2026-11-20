@@ -128,20 +128,39 @@ skill maps them **in document order**:
 If the counts differ, the skill logs `NOTE-ICON-UNMAPPED` and leaves the file
 alone. Mapping by position is only safe when the counts line up.
 
-## Ad-page removal (`--remove-pages`)
+## Ad-page removal (`--remove-ads` / `--remove-pages`)
 
 The test book had two copies of the same WeChat ad page:
 
 - `33 - 副本.html` in the manifest (`id="id"`) and spine.
 - `33.html` in the manifest (`id="id1"`) and at the end of the spine.
 
-`PAGE-AD` flags short pages containing “微信公众号” plus “QQ/书单/电子书下载/
-关注”. `PAGE-DUPLICATE` flags the pair. The skill does **not** delete them
-automatically. After the user agrees:
+`PAGE-AD` flags short pages containing “微信公众号/公众号” plus at least one of
+`QQ / 书单 / 电子书下载 / 关注 / 网盘`. The score adds points for title
+mismatch, absence from NCX/TOC, short length, and out-of-package images.
+
+The diagnosis prints a compact removal plan:
+
+```text
+## 建议删除
+- `33 - 副本.html`（score=0.99）：广告 score=0.99（含微信公众号；命中 QQ/书单/...）
+- `33.html`（score=0.99）：重复页；keep=（两页都是广告，均删除）
+
+python3 repair_epub.py "book.epub" --remove-pages "33 - 副本.html,33.html"
+```
+
+Preview and execute without copying hrefs:
 
 ```bash
-python3 repair_epub.py book.epub --remove-pages "33 - 副本.html,33.html"
+python3 repair_epub.py book.epub --remove-ads        # plan only
+python3 repair_epub.py book.epub --remove-ads --yes  # delete
 ```
+
+Only pages scoring ≥ 0.80 are auto-proposed. `--remove-ads` never deletes
+without `--yes`. Duplicate pages are auto-proposed only when at least one side
+is an ad; ordinary duplicate chapters stay report-only. The explicit
+`--remove-pages` path remains available for a page the user has inspected
+manually.
 
 This removes the manifest items, spine itemrefs, NCX entries, and the files,
 which also clears the dangling `../images/...` links inside the ad pages.

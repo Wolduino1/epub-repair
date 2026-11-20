@@ -1002,6 +1002,13 @@ class Analyzer:
         }
         self._noteref_targets: set = set()
         self._footnote_ids: List[Tuple[str, str]] = []
+        self.removal_plan: Dict[str, object] = {
+            "remove": [],
+            "keep": [],
+            "reasons": {},
+            "scores": {},
+            "command": "",
+        }
         self._run()
 
     def _issue(
@@ -1688,48 +1695,206 @@ class Analyzer:
                 count=unmapped,
             )
 
+    def _toc_hrefs(self) -> set:
+        hrefs = set()
+        for item in self.book.manifest_by_type("application/x-dtbncx+xml"):
+            resolved = self.book.resolve(
+                self.book.opf_path, str(item.get("href") or "")
+            )
+            if not resolved or not self.book.exists(resolved[0]):
+                continue
+            try:
+                entries = parse_ncx(self.book.read_text(resolved[0]))
+            except ET.ParseError:
+                continue
+            for entry in flatten_ncx(entries):
+                target = self.book.resolve(resolved[0], entry.get("src") or "")
+                if target:
+                    hrefs.add(target[0])
+        nav = self.book.nav_item()
+        if nav:
+            resolved = self.book.resolve(
+                self.book.opf_path, str(nav.get("href") or "")
+            )
+            if resolved and self.book.exists(resolved[0]):
+                text = self.book.read_text(resolved[0])
+                for match in LINK_ATTR_RE.finditer(text):
+                    value = match.group(2) if match.group(2) is not None else match.group(3)
+                    if not value or is_external_href(value):
+                        continue
+                    target = self.book.resolve(resolved[0], value)
+                    if target:
+                        hrefs.add(target[0])
+        return hrefs
+
     def _check_ads(self) -> None:
-        ad_files = []
-        normalized = []
         keywords = ("微信公众号", "公众号")
-        calls = ("QQ", "书单", "电子书下载", "关注")
+        calls = ("QQ", "书单", "电子书下载", "关注", "网盘")
+        book_title = ((self.book.metadata or {}).get("titles") or [""])[0]
+        toc_hrefs = self._toc_hrefs()
+        order = {doc.rel: index for index, doc in enumerate(self.book.ordered_docs())}
+        normalized = []
+        ad_scores = {}
+        ad_reasons = {}
+
         for doc in self.book.ordered_docs():
             text = doc.text
-            if len(text) <= 5000 and any(k in text for k in keywords) and any(
-                c in text for c in calls
-            ):
-                ad_files.append(doc.rel)
-                self._issue(
-                    "PAGE-AD",
-                    "warning",
-                    "页面内容像广告/公众号导流页。",
-                    file=doc.rel,
-                    repair="remove-pages",
-                    evidence=doc.title or strip_tags(text)[:80],
-                )
             plain = strip_tags(text)
             if len(plain) >= 50:
                 normalized.append((doc.rel, plain))
+            if len(text) > 5000:
+                continue
+            if not any(keyword in text for keyword in keywords):
+                continue
+            call_hits = [call for call in calls if call in text]
+            if not call_hits:
+                continue
 
-        self.counts["ad_pages"] = len(ad_files)
+            title_mismatch = bool(
+                book_title
+                and doc.title
+                and book_title not in doc.title
+                and doc.title not in book_title
+            )
+            in_toc = doc.rel in toc_hrefs
+            short = len(plain) <= 2000
+            out_root = bool(re.search(r'(?:href|src)="\.\./', text))
+            score = (
+                0.45
+                + 0.08 * len(call_hits)
+                + 0.10 * title_mismatch
+                + 0.10 * (not in_toc)
+                + 0.05 * short
+                + 0.10 * out_root
+                + 0.05 * ("微信公众号" in text)
+            )
+            score = min(0.99, round(score, 2))
 
+            reason_parts = [
+                "含微信公众号" if "微信公众号" in text else "含公众号",
+                "命中 " + "/".join(call_hits),
+            ]
+            if title_mismatch:
+                reason_parts.append("标题与书名不符")
+            if not in_toc:
+                reason_parts.append("不在目录/NCX")
+            if short:
+                reason_parts.append("短页")
+            if out_root:
+                reason_parts.append("引用包外图片")
+            ad_scores[doc.rel] = score
+            ad_reasons[doc.rel] = "；".join(reason_parts)
+            self._issue(
+                "PAGE-AD",
+                "warning",
+                "页面内容像广告/公众号导流页。",
+                file=doc.rel,
+                repair="remove-pages",
+                evidence="score=%.2f；%s" % (score, ad_reasons[doc.rel]),
+            )
+
+        self.counts["ad_pages"] = len(ad_scores)
+        remove = set()
+        keep = set()
+        plan_reasons = {}
+        plan_scores = {}
+
+        for rel, score in ad_scores.items():
+            if score >= 0.80:
+                remove.add(rel)
+                plan_reasons[rel] = "广告 score=%.2f（%s）" % (
+                    score,
+                    ad_reasons[rel],
+                )
+                plan_scores[rel] = score
+
+        seen_pairs = set()
         for index, (rel, plain) in enumerate(normalized):
             for other_rel, other_plain in normalized[:index]:
+                pair = tuple(sorted((rel, other_rel)))
+                if pair in seen_pairs:
+                    continue
                 tolerance = max(30, int(len(plain) * 0.03))
-                if (
+                if not (
                     abs(len(plain) - len(other_plain)) <= tolerance
                     and plain[:80] == other_plain[:80]
                     and plain[-80:] == other_plain[-80:]
                 ):
-                    self._issue(
-                        "PAGE-DUPLICATE",
-                        "info",
-                        "两个页面内容几乎相同，可能是重复页。",
-                        file=rel,
-                        evidence=other_rel,
-                        repair="remove-pages",
+                    continue
+                seen_pairs.add(pair)
+
+                rel_ad = ad_scores.get(rel, 0) >= 0.80
+                other_ad = ad_scores.get(other_rel, 0) >= 0.80
+                if rel_ad and other_ad:
+                    chosen_keep = ""
+                    chosen_remove = [rel, other_rel]
+                    evidence = "keep=（两页都是广告，均删除）；remove=%s,%s" % (
+                        rel,
+                        other_rel,
                     )
-                    break
+                elif rel_ad or other_ad:
+                    ad_rel = rel if rel_ad else other_rel
+                    keep_rel = other_rel if rel_ad else rel
+                    chosen_keep = keep_rel
+                    chosen_remove = [ad_rel]
+                    evidence = "keep=%s；remove=%s" % (keep_rel, ad_rel)
+                else:
+                    if (other_rel in toc_hrefs) != (rel in toc_hrefs):
+                        keep_rel = other_rel if other_rel in toc_hrefs else rel
+                    else:
+                        keep_rel = (
+                            other_rel
+                            if order.get(other_rel, 10**6)
+                            <= order.get(rel, 10**6)
+                            else rel
+                        )
+                    chosen_keep = keep_rel
+                    chosen_remove = [rel if keep_rel == other_rel else other_rel]
+                    evidence = "keep=%s；remove=%s（仅报告，不自动删除）" % (
+                        keep_rel,
+                        chosen_remove[0],
+                    )
+
+                self._issue(
+                    "PAGE-DUPLICATE",
+                    "info",
+                    "两个页面内容几乎相同，可能是重复页。",
+                    file=rel,
+                    evidence=evidence,
+                    repair="remove-pages" if (rel_ad or other_ad) else "",
+                )
+                if chosen_keep:
+                    keep.add(chosen_keep)
+                if rel_ad or other_ad:
+                    for item in chosen_remove:
+                        if item not in keep:
+                            remove.add(item)
+                            plan_reasons.setdefault(item, "重复页；" + evidence)
+                            plan_scores.setdefault(
+                                item, max(ad_scores.get(item, 0), 0.80)
+                            )
+
+        remove -= keep
+        ordered_remove = sorted(
+            remove, key=lambda rel: order.get(rel, 10**6)
+        )
+        opf_dir = self.book.opf_dir or "."
+        remove_hrefs = [
+            posixpath.relpath(rel, opf_dir) for rel in ordered_remove
+        ]
+        self.removal_plan = {
+            "remove": ordered_remove,
+            "remove_hrefs": remove_hrefs,
+            "keep": sorted(keep, key=lambda rel: order.get(rel, 10**6)),
+            "reasons": plan_reasons,
+            "scores": plan_scores,
+            "command": "",
+        }
+        if remove_hrefs:
+            self.removal_plan["command"] = (
+                'python3 repair_epub.py "%s" --remove-pages "%s"'
+                % (self.book.path, ",".join(remove_hrefs))
+            )
 
     def _check_orphans(self) -> None:
         footnote_ids = set(self._footnote_ids)
@@ -1906,6 +2071,7 @@ class Report:
         return {
             "stats": self.stats(),
             "findings": [f.to_dict() for f in self.findings],
+            "removal_plan": self.analyzer.removal_plan,
         }
 
     def to_markdown(self, verbose: bool = False) -> str:
@@ -1976,6 +2142,28 @@ class Report:
                     lines.append("- 可修复项：`%s`" % finding.repair)
                 else:
                     lines.append("- 处理：仅报告，需人工判断")
+        plan = self.analyzer.removal_plan
+        if any(f.code.startswith("PAGE-") for f in self.findings):
+            lines.append("")
+            lines.append("## 建议删除")
+            if plan.get("remove"):
+                for rel in plan["remove"]:
+                    score = plan["scores"].get(rel)
+                    reason = plan["reasons"].get(rel, "重复页")
+                    score_text = "（score=%.2f）" % score if score is not None else ""
+                    lines.append("- `%s`%s：%s" % (rel, score_text, reason))
+                lines.append("")
+                lines.append("```bash")
+                lines.append(str(plan.get("command", "")))
+                lines.append("```")
+                lines.append("")
+                lines.append(
+                    "删除前请确认；`--remove-ads` 默认只打印计划，执行需加 `--yes`。"
+                )
+            else:
+                lines.append(
+                    "检测到广告/重复特征，但置信度不足或仅需报告；请人工确认后使用 `--remove-pages`。"
+                )
         if self.profile != "deep":
             visible_ids = {id(f) for f in self.findings}
             hidden_fixable = [

@@ -1,8 +1,8 @@
 ---
 name: epub-repair
-description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, and broken packaging. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
-version: 1.1.0
-compatibility: Python 3.9+ standard library only. EPUBCheck is optional; setup_epubcheck.py detects macOS/Windows/Linux and installs only with user consent.
+description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
+version: 1.3.0
+compatibility: Core repair is Python 3.9+ standard library only. The optional Simplified/Traditional converter needs OpenCC (`opencc-python-reimplemented`); EPUBCheck is optional and installs only with user consent.
 ---
 
 # EPUB Repair
@@ -133,6 +133,9 @@ Useful flags:
 --fix all                 # include metadata fills
 --notes-title "本节注释"   # override the notes heading
 --remove-pages "ad.html"  # explicitly drop an ad/extra page from manifest+spine
+--remove-ads              # preview high-confidence ad/duplicate removal
+--remove-ads --yes        # execute that removal
+--yes                     # required with --remove-ads to actually delete
 -o path/to/fixed.epub     # choose the output path
 --force                   # allow overwriting the output (ask first)
 ```
@@ -140,6 +143,17 @@ Useful flags:
 `--remove-pages` takes comma-separated hrefs, for example
 `--remove-pages "33 - 副本.html,33.html"`. Only use it for pages the user has
 agreed to remove; it deletes the manifest/spine entry and the file.
+
+`--remove-ads` is the token-saving path for the common case. It reads the
+diagnostic's high-confidence removal plan, prints the exact pages and reasons,
+and **does nothing until `--yes` is added**. A page is eligible when it is short,
+contains “微信公众号/公众号” plus at least one of `QQ / 书单 / 电子书下载 / 关注 /
+网盘`, and scores ≥ 0.80 after checking title mismatch, TOC/NCX absence,
+out-of-package images, and length. Duplicate pages are auto-proposed only when at
+least one side is an ad; ordinary duplicate chapters remain report-only.
+
+The `diagnose` report already includes a `## 建议删除` section with the exact
+one-line command, so the agent usually copies that instead of rereading pages.
 
 The repair is idempotent: running it on an already-fixed book reports “无需修复”
 and does not create a new file.
@@ -244,6 +258,39 @@ Remember: **EPUBCheck can be green while the original problem remains.** A
 private `data-*` attribute and an empty `<span>` are valid EPUB. That is why the
 semantic checks are not optional.
 
+## Optional — Simplified/Traditional Chinese conversion
+
+When the user asks for 简繁转换 / 繁体化 / 简体化, use the optional converter
+instead of rewriting the book with EbookLib/BeautifulSoup:
+
+```bash
+python3 <skill-dir>/scripts/convert_script.py book.epub --to s2t
+python3 <skill-dir>/scripts/convert_script.py book.epub --to t2s -o book-simplified.epub
+python3 <skill-dir>/scripts/convert_script.py book.epub --to s2tw --dry-run
+```
+
+Modes: `s2t`, `t2s`, `s2tw`, `s2twp`, `tw2s`, `tw2sp`, `s2hk`, `hk2s`, `t2tw`,
+`t2hk`. The script needs OpenCC:
+
+```bash
+pip install opencc-python-reimplemented
+# or, without a permanent install:
+uv run --with opencc-python-reimplemented python convert_script.py ...
+```
+
+The converter changes **visible text only**: HTML text nodes, OPF metadata text,
+NCX labels, and `lang`/`dc:language`. It leaves tags, attributes, ids, hrefs,
+file names, CSS, `dc:identifier`, and dates untouched, so links and styles keep
+working. `<script>`/`<style>` and (by default) `<code>`/`<pre>` are skipped; use
+`--include-code` if prose lives in those tags.
+
+The source is read-only; the default output is `<name>（繁体版）.epub` or
+`<name>（简体版）.epub`. Existing output requires `--force`. Run
+`validate_epub.py` afterward as usual.
+
+See `references/script-conversion.md` for the exact conversion scope, modes, and
+limitations.
+
 ## Step 4 — Real-device verification
 
 Tell the user exactly what to test:
@@ -269,8 +316,8 @@ re-run the same repair blindly.
 | `NOTE-NUMBERED-TOP` | numbered `[n]` links point at the chapter top | `endnotes` |
 | `NOTE-ICON-IMAGE` | “注” is a standalone `<sup><img>` with no link | `note-icons` |
 | `NOTE-ICON-UNMAPPED` | icon/list counts differ; mapping would be guesswork | report only |
-| `PAGE-AD` | a short page looks like a WeChat/ad page | `--remove-pages` |
-| `PAGE-DUPLICATE` | two pages have nearly identical content | `--remove-pages` |
+| `PAGE-AD` | short page with 公众号 + QQ/书单/电子书下载/关注/网盘; score shown | `--remove-ads` / `--remove-pages` |
+| `PAGE-DUPLICATE` | two pages have nearly identical content | `--remove-pages`; `--remove-ads` when ad-related |
 | `NOTE-NOTEREF-DANGLING` | noteref points to a missing file/anchor | report only |
 | `NOTE-ORPHAN` | a footnote is never referenced | report only |
 | `NOTE-NOTEREF-TARGET` | noteref points at an element that is not a footnote | report only |
@@ -356,12 +403,18 @@ Apple Books / 掌阅各测一处；失败时把截图发回。
   order, and only when the counts are equal. A mismatch is reported.
 - `--remove-pages` is explicit. The skill flags ad-like pages (`PAGE-AD`) but
   does not delete them until the user agrees and passes their hrefs.
+- `--remove-ads` only auto-proposes pages scoring ≥ 0.80; it prints the plan by
+  default and requires `--yes` to delete. Low-confidence pages stay report-only.
+  Ordinary duplicate chapters are not auto-deleted.
 - `--fix all` fills missing metadata from the filename, detected language, and a
   fresh UUID. Review those values with the user.
 - EPUB2 → 3 upgrade is minimal by design: manifest order, spine order, original
   CSS, NCX, and `guide` are preserved.
 - The online EPUBCheck path depends on a third-party website's availability and
   file-size limits; the local path is preferred.
+- Simplified/Traditional conversion is optional and needs OpenCC. It leaves ids,
+  hrefs, file names, CSS `content` strings, and `dc:identifier` unchanged by
+  design; proper nouns and regional vocabulary still need review.
 - The skill does not process DRM-protected books.
 
 ## Files
@@ -373,11 +426,14 @@ scripts/repair_epub.py       conservative repair (--fix, --dry-run, --force)
 scripts/validate_epub.py     built-in checks + optional EPUBCheck
 scripts/epubcheck_runner.py  local EPUBCheck detection and JSON summary
 scripts/setup_epubcheck.py   OS detection + guided/automatic EPUBCheck install
+scripts/convert_script.py    optional Simplified/Traditional converter (OpenCC)
 references/triage.md         intake wording and symptom → profile mapping
 references/footnote-repair.md
 references/numbered-endnotes.md
+references/script-conversion.md
 references/epub3-upgrade.md
 references/reader-compatibility.md
 references/epubcheck-setup.md
+requirements-convert.txt     optional OpenCC dependency for convert_script.py
 assets/footnote.css          note typography used by repair_epub.py
 ```
