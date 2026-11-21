@@ -44,7 +44,7 @@ usually means calibre; an OPF `generator` meta often names the producer.
 | “数字注释跳回章首”“[3] 点了没用” | `footnote` | Numbered links all point at `filepos…` |
 | “注字打开是一张图片”“注不是链接” | `footnote` | `<sup><img>` icon with no anchor |
 | “弹出一个黑框”“悬停黑块” | `footnote` | CSS tooltip rule |
-| “有一页广告”“公众号页” | `layout` | `PAGE-AD`; `--remove-ads` previews the removal |
+| “有一页广告”“公众号页” | `layout` | `PAGE-AD`; copyright/colophon contact pages are suppressed |
 | “乱码”“方框”“缺字” | `encoding` | Charset or entity problem |
 | “目录点不进去”“跳转错位” | `toc` | nav/NCX/spine/anchors |
 | “排版乱了”“图片不显示” | `layout` | CSS/resources/case paths |

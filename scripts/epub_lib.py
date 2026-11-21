@@ -1728,8 +1728,78 @@ class Analyzer:
         return hrefs
 
     def _check_ads(self) -> None:
-        keywords = ("微信公众号", "公众号")
-        calls = ("QQ", "书单", "电子书下载", "关注", "网盘")
+        # Strong terms are specific to "free e-book / account funnel" ads;
+        # weak terms (公众号, 服务号, 关注, 官网, 微博…) also appear on legitimate
+        # copyright/colophon pages, so they never trigger PAGE-AD alone.
+        strong_terms = (
+            "免费得到",
+            "免费获取",
+            "免费领取",
+            "免费下载",
+            "回复链接",
+            "回复书名",
+            "回复数字",
+            "回复关键词",
+            "回复领取",
+            "回复获取",
+            "书单",
+            "电子书下载",
+            "电子书合集",
+            "全网电子书",
+            "网盘",
+            "QQ",
+            "加微信",
+            "代找书",
+            "找书服务",
+            "z-library",
+            "zlibrary",
+        )
+        very_strong_terms = (
+            "免费得到",
+            "免费获取",
+            "免费领取",
+            "免费下载",
+            "电子书合集",
+            "全网电子书",
+            "网盘",
+            "z-library",
+            "zlibrary",
+            "代找书",
+            "找书服务",
+            "加微信",
+            "QQ群",
+        )
+        weak_terms = (
+            "公众号",
+            "服务号",
+            "微信",
+            "关注",
+            "二维码",
+            "扫码",
+            "官网",
+            "微博",
+            "天猫",
+            "京东",
+        )
+        legal_terms = (
+            "ISBN",
+            "书号",
+            "CIP",
+            "图书在版编目",
+            "版权所有",
+            "侵权必究",
+            "出版发行",
+            "版次",
+            "印次",
+            "印张",
+            "字数",
+            "定价",
+            "责任编辑",
+            "装帧设计",
+        )
+        contact_terms = ("官网", "微博", "天猫", "京东", "服务号")
+        generic_titles = ("版权", "出版信息", "版权页", "关于本书", "图书在版编目")
+
         book_title = ((self.book.metadata or {}).get("titles") or [""])[0]
         toc_hrefs = self._toc_hrefs()
         order = {doc.rel: index for index, doc in enumerate(self.book.ordered_docs())}
@@ -1744,36 +1814,51 @@ class Analyzer:
                 normalized.append((doc.rel, plain))
             if len(text) > 5000:
                 continue
-            if not any(keyword in text for keyword in keywords):
+
+            title = (doc.title or "").strip()
+            legal_hits = [term for term in legal_terms if term in text]
+            contact_hits = [term for term in contact_terms if term in text]
+            has_public = ("公众号" in text or "服务号" in text or "微信" in text)
+            strong_hits = [term for term in strong_terms if term in text]
+            weak_hits = [term for term in weak_terms if term in text]
+            generic_title = any(term in title for term in generic_titles)
+
+            # Copyright / imprint / publisher-contact page: never an ad.
+            if legal_hits or generic_title:
                 continue
-            call_hits = [call for call in calls if call in text]
-            if not call_hits:
+            if has_public and len(contact_hits) >= 2 and not strong_hits:
+                continue
+
+            if not has_public or not strong_hits:
+                continue
+            if len(strong_hits) < 2 and not any(
+                term in text for term in very_strong_terms
+            ):
                 continue
 
             title_mismatch = bool(
                 book_title
-                and doc.title
-                and book_title not in doc.title
-                and doc.title not in book_title
+                and title
+                and book_title not in title
+                and title not in book_title
             )
             in_toc = doc.rel in toc_hrefs
             short = len(plain) <= 2000
             out_root = bool(re.search(r'(?:href|src)="\.\./', text))
             score = (
-                0.45
-                + 0.08 * len(call_hits)
-                + 0.10 * title_mismatch
-                + 0.10 * (not in_toc)
+                0.55
+                + 0.18 * len(strong_hits)
+                + 0.03 * len(weak_hits)
+                + 0.15 * title_mismatch
+                + 0.05 * (not in_toc)
                 + 0.05 * short
-                + 0.10 * out_root
-                + 0.05 * ("微信公众号" in text)
+                + 0.05 * out_root
             )
             score = min(0.99, round(score, 2))
 
-            reason_parts = [
-                "含微信公众号" if "微信公众号" in text else "含公众号",
-                "命中 " + "/".join(call_hits),
-            ]
+            reason_parts = ["强广告词：" + "/".join(strong_hits)]
+            if weak_hits:
+                reason_parts.append("弱信号：" + "/".join(weak_hits))
             if title_mismatch:
                 reason_parts.append("标题与书名不符")
             if not in_toc:

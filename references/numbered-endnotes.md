@@ -135,15 +135,30 @@ The test book had two copies of the same WeChat ad page:
 - `33 - 副本.html` in the manifest (`id="id"`) and spine.
 - `33.html` in the manifest (`id="id1"`) and at the end of the spine.
 
-`PAGE-AD` flags short pages containing “微信公众号/公众号” plus at least one of
-`QQ / 书单 / 电子书下载 / 关注 / 网盘`. The score adds points for title
-mismatch, absence from NCX/TOC, short length, and out-of-package images.
+`PAGE-AD` uses a two-tier signal model:
+
+- **Strong ad terms**: `免费得到`, `回复链接`, `书单`, `电子书下载`,
+  `网盘`, `QQ`, `加微信`, `代找书`, `找书服务`, `z-library`…
+- **Weak terms**: `公众号`, `服务号`, `关注`, `微信`, `二维码`, `官网`,
+  `微博`, `天猫`… These never trigger removal on their own.
+
+A page needs at least two strong terms (or one very strong term such as
+`免费得到`/`网盘`/`z-library`/`加微信`) and a score ≥ 0.80. The score also
+considers title mismatch, TOC/NCX absence, short length, and out-of-package
+images.
+
+**Copyright/imprint veto.** Pages with legal metadata (`ISBN`, `CIP`,
+`图书在版编目`, `版权所有`, `出版发行`, `版次`, `印次`, `定价`…) or a publisher
+contact pattern (official website plus Weibo/Tmall and official 公众号/服务号,
+with no strong ad terms) are not flagged. This prevents a legitimate colophon
+such as the 理想国 contact page—website, Weibo, Tmall, official 公众号/服务号
+QR codes—from being mistaken for an ad just because it mentions “公众号”.
 
 The diagnosis prints a compact removal plan:
 
 ```text
 ## 建议删除
-- `33 - 副本.html`（score=0.99）：广告 score=0.99（含微信公众号；命中 QQ/书单/...）
+- `33 - 副本.html`（score=0.99）：广告 score=0.99（强广告词：免费得到/回复链接/书单/...）
 - `33.html`（score=0.99）：重复页；keep=（两页都是广告，均删除）
 
 python3 repair_epub.py "book.epub" --remove-pages "33 - 副本.html,33.html"

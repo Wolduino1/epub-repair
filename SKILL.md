@@ -1,7 +1,7 @@
 ---
 name: epub-repair
 description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
-version: 1.3.1
+version: 1.3.2
 compatibility: Core repair is Python 3.9+ standard library only. The optional Simplified/Traditional converter needs OpenCC (`opencc-python-reimplemented`); EPUBCheck is optional and installs only with user consent.
 ---
 
@@ -153,11 +153,17 @@ agreed to remove; it deletes the manifest/spine entry and the file.
 
 `--remove-ads` is the token-saving path for the common case. It reads the
 diagnostic's high-confidence removal plan, prints the exact pages and reasons,
-and **does nothing until `--yes` is added**. A page is eligible when it is short,
-contains “微信公众号/公众号” plus at least one of `QQ / 书单 / 电子书下载 / 关注 /
-网盘`, and scores ≥ 0.80 after checking title mismatch, TOC/NCX absence,
-out-of-package images, and length. Duplicate pages are auto-proposed only when at
-least one side is an ad; ordinary duplicate chapters remain report-only.
+and **does nothing until `--yes` is added**. A page is eligible only when it has
+at least two strong ad signals (or one very strong one) such as
+`免费得到 / 回复链接 / 书单 / 电子书下载 / 网盘 / QQ / 加微信 / 代找书`, scores
+≥ 0.80, and passes the copyright-page checks. “公众号 / 关注 / 官网 / 微博 /
+天猫” are weak signals and never trigger a removal on their own.
+
+Pages with copyright/imprint evidence (`ISBN`, `CIP`, `版权所有`, `出版发行`,
+`版次`, `印次`, `定价`…) or a publisher-contact pattern (official website plus
+Weibo/Tmall and official 公众号/服务号, without strong ad terms) are suppressed.
+Duplicate pages are auto-proposed only when at least one side is an ad; ordinary
+duplicate chapters remain report-only.
 
 The `diagnose` report already includes a `## 建议删除` section with the exact
 one-line command, so the agent usually copies that instead of rereading pages.
@@ -323,7 +329,7 @@ re-run the same repair blindly.
 | `NOTE-NUMBERED-TOP` | numbered `[n]` links point at the chapter top | `endnotes` |
 | `NOTE-ICON-IMAGE` | “注” is a standalone `<sup><img>` with no link | `note-icons` |
 | `NOTE-ICON-UNMAPPED` | icon/list counts differ; mapping would be guesswork | report only |
-| `PAGE-AD` | short page with 公众号 + QQ/书单/电子书下载/关注/网盘; score shown | `--remove-ads` / `--remove-pages` |
+| `PAGE-AD` | strong ad terms + public-account funnel; copyright/colophon pages suppressed | `--remove-ads` / `--remove-pages` |
 | `PAGE-DUPLICATE` | two pages have nearly identical content | `--remove-pages`; `--remove-ads` when ad-related |
 | `NOTE-NOTEREF-DANGLING` | noteref points to a missing file/anchor | report only |
 | `NOTE-ORPHAN` | a footnote is never referenced | report only |
