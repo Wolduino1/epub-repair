@@ -1,7 +1,7 @@
 ---
 name: epub-repair
-description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
-version: 1.3.2
+description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, PDF-conversion artefacts (extra spaces inside Chinese words, ----/ーー dashes, ASCII punctuation, mismatched quotes), dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, PDF 转换, 中文空格, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
+version: 1.4.1
 compatibility: Core repair is Python 3.9+ standard library only. The optional Simplified/Traditional converter needs OpenCC (`opencc-python-reimplemented`); EPUBCheck is optional and installs only with user consent.
 ---
 
@@ -50,6 +50,13 @@ Never re-ask information already present in the prompt.
 - F. 数字注释跳转到错误位置（例如都跳回章首）
 - G. 注释图标被打开成图片，而不是链接
 - H. 广告 / 重复页
+- I. 存在 PDF 转换痕迹（异常空格如“周 围”、`----`/`ーー`、引号不配对等）
+
+If the user chooses I, also ask for the original PDF (or a screenshot of the
+affected page) so ambiguous cases can be checked. It is fine if the PDF is not
+available (for example a z-library download); explain that rule-based cleanup
+can still run, but repeated/mixed punctuation such as `!!` or `？！` will be
+left unchanged and reported for manual review.
 
 If no screenshot is attached, add: **“方便的话发一张阅读器截图或手机拍屏，能更快定位。”** If one is already attached, do not ask again.
 
@@ -73,7 +80,8 @@ python3 <skill-dir>/scripts/diagnose_epub.py book.epub --profile auto
 | Notes do nothing / black box / invisible | `footnote` | private note attributes, noteref targets, note CSS |
 | Garbled text | `encoding` | declared charset, strict decoding, entities |
 | TOC or jumps wrong | `toc` | nav, NCX, spine, anchors |
-| Layout / images / fonts | `layout` | CSS, resources, case-mismatched paths |
+| Layout / images / fonts | `layout` | CSS, resources, case-mismatched paths, CJK spacing |
+| PDF conversion artefacts (spaces, dashes, punctuation, quotes) | `layout` | `TEXT-CJK-SPACE`, `TEXT-PDF-ARTIFACT`, `TEXT-PUNCT-AMBIG` |
 | Unclear | `auto` | fingerprint, then the best profile |
 
 `auto` is the default. `--deep` shows everything; `--verbose` expands file
@@ -127,6 +135,8 @@ This writes `book（修复版）.epub` next to the input and runs the `safe` set
 | `titles` | fix `<title>` that is empty or only “1”/“2”, using NCX parent labels | ✅ |
 | `language` | fix `lang="en"` on clearly Chinese/Japanese/Korean text | ✅ (high confidence only) |
 | `entities` | replace undeclared HTML entities such as `&nbsp;` | ✅ |
+| `cjk-spaces` | remove PDF-wrap spaces inside Chinese words (`周 围` → `周围`) | opt-in: `--fix cjk-spaces` (or `--fix safe,cjk-spaces`) |
+| `pdf-artifacts` | full PDF cleanup: spaces, `----`/`ーー` dashes, ASCII punctuation in Chinese context, ellipses, middle dots, straight/reversed quotes | opt-in: `--fix pdf-artifacts` (or `--fix safe,pdf-artifacts`) |
 | `encoding` | convert gb18030/big5/shift_jis/cp1252 documents to UTF-8 | ✅ (strict decode only) |
 | `resources` | repair case-mismatched paths (`Cover.JPG` → `cover.jpg`) | ✅ |
 | `metadata` | fill missing title/language/identifier, add `dcterms:modified` | only with `--fix all` or explicit request |
@@ -137,6 +147,9 @@ Useful flags:
 ```bash
 --dry-run                 # show the change log, write nothing
 --fix footnotes,epub3     # run only selected groups
+--fix cjk-spaces          # only clean PDF-wrap spaces in Chinese text
+--fix pdf-artifacts       # full PDF-artifact cleanup (includes cjk-spaces)
+--fix safe,pdf-artifacts  # safe set plus full PDF-artifact cleanup
 --fix all                 # include metadata fills
 --notes-title "本节注释"   # override the notes heading
 --remove-pages "ad.html"  # explicitly drop an ad/extra page from manifest+spine
@@ -167,6 +180,25 @@ duplicate chapters remain report-only.
 
 The `diagnose` report already includes a `## 建议删除` section with the exact
 one-line command, so the agent usually copies that instead of rereading pages.
+
+PDF conversion cleanup has two opt-in levels:
+
+- `cjk-spaces` only cleans spaces (the 1.4.0 rule set).
+- `pdf-artifacts` runs the full set: spaces, dash runs (`----`, `---`, `--`,
+  `ーー`, `ー 一`, spaced `— —`, and `一一` in dash context), ellipses (`...`,
+  `......`, `…...`, lone `…` → `……`), ASCII punctuation adjacent to Han text or
+  quotes (`, ? ! : ; .` → `，？！：；。`), mixed middle dots (`•`, `・` → `·`),
+  straight double/single quotes and clearly reversed curly quotes.
+
+Both groups are opt-in because a few cases can be intentional: headings with
+spaces (`中文版序 五段旅程`, `结 论`), `一一对应` / `一一展示`, and repeated or
+mixed exclamation/question marks (`!!`, `？！`, `！?`). Diagnostics use
+thresholds (`TEXT-CJK-SPACE` ≥ 50 Han–Han gaps; `TEXT-PDF-ARTIFACT` ≥ 20
+non-space hits). Repeated or mixed sentence marks are reported as
+`TEXT-PUNCT-AMBIG` and never rewritten — check the original PDF before changing
+them. Spaces between Latin words and between Latin and Han text are left
+untouched. Spaces inside Chinese words and around Chinese punctuation/quotes/
+middle dots, plus digit–Han gaps, are cleaned; NCX labels are cleaned too.
 
 The repair is idempotent: running it on an already-fixed book reports “无需修复”
 and does not create a new file.
@@ -331,6 +363,9 @@ re-run the same repair blindly.
 | `NOTE-ICON-UNMAPPED` | icon/list counts differ; mapping would be guesswork | report only |
 | `PAGE-AD` | strong ad terms + public-account funnel; copyright/colophon pages suppressed | `--remove-ads` / `--remove-pages` |
 | `PAGE-DUPLICATE` | two pages have nearly identical content | `--remove-pages`; `--remove-ads` when ad-related |
+| `TEXT-CJK-SPACE` | systematic spaces inside Chinese words (PDF line-wrap artefacts) | `--fix cjk-spaces` / `pdf-artifacts` (opt-in) |
+| `TEXT-PDF-ARTIFACT` | PDF dashes, ellipses, ASCII punctuation, middle dots, straight/reversed quotes | `--fix pdf-artifacts` (opt-in) |
+| `TEXT-PUNCT-AMBIG` | repeated/mixed `!!`, `？！`, `！?` — could be expressive | report only; verify against PDF |
 | `NOTE-NOTEREF-DANGLING` | noteref points to a missing file/anchor | report only |
 | `NOTE-ORPHAN` | a footnote is never referenced | report only |
 | `NOTE-NOTEREF-TARGET` | noteref points at an element that is not a footnote | report only |
@@ -428,7 +463,16 @@ Apple Books / 掌阅各测一处；失败时把截图发回。
 - Simplified/Traditional conversion is optional and needs OpenCC. It leaves ids,
   hrefs, file names, CSS `content` strings, and `dc:identifier` unchanged by
   design; proper nouns and regional vocabulary still need review.
-- The skill does not process DRM-protected books.
+- PDF cleanup is opt-in (`cjk-spaces` for spacing only, `pdf-artifacts` for the
+  full set) and works on text nodes and NCX labels. It leaves spaces between
+  Latin and Han text alone, so mixed-language spacing that the typesetter
+  intended is preserved. It does not process DRM-protected books.
+- `pdf-artifacts` is rule-based: dashes, ellipses, ASCII punctuation in a Han
+  context, common middle-dot variants, straight quotes and clearly reversed
+  curly quotes. Repeated or mixed sentence punctuation (`!!`, `？！`, `！?`) is
+  reported as `TEXT-PUNCT-AMBIG` and left unchanged because it may be
+  intentional; verify against the original PDF. `一一` is only converted to
+  `——` outside common legitimate patterns (`唯一一个`, `一一展示`, …).
 
 ## Files
 
@@ -443,6 +487,7 @@ scripts/convert_script.py    optional Simplified/Traditional converter (OpenCC)
 references/triage.md         intake wording and symptom → profile mapping
 references/footnote-repair.md
 references/numbered-endnotes.md
+references/pdf-artifacts.md
 references/script-conversion.md
 references/epub3-upgrade.md
 references/reader-compatibility.md

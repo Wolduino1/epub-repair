@@ -66,6 +66,8 @@ def main(argv=None) -> int:
             "note_icons": analyzer.counts.get("note_icons", 0),
             "inline_notes": analyzer.counts.get("inline_notes", 0),
             "ad_pages": analyzer.counts.get("ad_pages", 0),
+            "cjk_spaces": analyzer.counts.get("cjk_spaces", 0),
+            "pdf_artifacts": analyzer.counts.get("pdf_artifacts", 0),
         }
         if args.require_epub3 and not (book.version or "").startswith("3"):
             findings.append(
@@ -102,6 +104,10 @@ def main(argv=None) -> int:
             "- 内置检查：%d error / %d warning"
             % (len(errors), len(warnings))
         )
+        if stats.get("cjk_spaces"):
+            print("- 中文词间多余空格：%s 处" % stats.get("cjk_spaces"))
+        if stats.get("pdf_artifacts"):
+            print("- 其他 PDF 转换痕迹：%s 处" % stats.get("pdf_artifacts"))
 
     if findings:
         print("")

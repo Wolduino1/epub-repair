@@ -47,6 +47,8 @@ ALL_FIXES = [
     "resources",
     "metadata",
     "packaging",
+    "cjk-spaces",
+    "pdf-artifacts",
 ]
 SAFE_FIXES = [
     "footnotes",
@@ -277,6 +279,96 @@ def fix_entities(book: L.EpubBook, log) -> int:
             book.write_text(rel, new_text)
             total += count
             log_add(log, "[entities] %s：替换 %d 个命名实体" % (rel, count))
+    if total:
+        book.reload_docs()
+    return total
+
+
+def fix_cjk_spaces(book: L.EpubBook, log) -> int:
+    """Clean PDF-wrap spaces inside Chinese text (opt-in: --fix cjk-spaces)."""
+    total = 0
+    for rel, doc in list(book.docs.items()):
+        new_text, changed_nodes = L.clean_cjk_spaces_markup(doc.text)
+        if new_text == doc.text:
+            continue
+        removed = len(doc.text) - len(new_text)
+        book.write_text(rel, new_text)
+        total += max(removed, changed_nodes)
+        log_add(
+            log,
+            "[cjk-spaces] %s：清理 %d 个文本节点（约 %d 处空格）"
+            % (rel, changed_nodes, removed),
+        )
+
+    ncx_re = re.compile(r"(<text\b[^>]*>)(.*?)(</text\s*>)", re.S | re.I)
+    for item in book.manifest_by_type("application/x-dtbncx+xml"):
+        resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+        if not resolved or not book.exists(resolved[0]):
+            continue
+        text = book.read_text(resolved[0])
+        changed = [0]
+
+        def repl(match):
+            cleaned = L.clean_cjk_spaces(match.group(2))
+            if cleaned != match.group(2):
+                changed[0] += 1
+            return match.group(1) + cleaned + match.group(3)
+
+        new_text = ncx_re.sub(repl, text)
+        if new_text != text:
+            book.write_text(resolved[0], new_text)
+            total += changed[0]
+            log_add(
+                log,
+                "[cjk-spaces] %s：清理 %d 个目录条目"
+                % (resolved[0], changed[0]),
+            )
+
+    if total:
+        book.reload_docs()
+    return total
+
+
+def fix_pdf_artifacts(book: L.EpubBook, log) -> int:
+    """Full PDF-conversion cleanup (opt-in: --fix pdf-artifacts)."""
+    total = 0
+    for rel, doc in list(book.docs.items()):
+        new_text, changed_nodes = L.clean_pdf_artifacts_markup(doc.text)
+        if new_text == doc.text:
+            continue
+        removed = len(doc.text) - len(new_text)
+        book.write_text(rel, new_text)
+        total += changed_nodes
+        log_add(
+            log,
+            "[pdf-artifacts] %s：清理 %d 个文本节点（净变化 %+d 字符）"
+            % (rel, changed_nodes, -removed),
+        )
+
+    ncx_re = re.compile(r"(<text\b[^>]*>)(.*?)(</text\s*>)", re.S | re.I)
+    for item in book.manifest_by_type("application/x-dtbncx+xml"):
+        resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+        if not resolved or not book.exists(resolved[0]):
+            continue
+        text = book.read_text(resolved[0])
+        changed = [0]
+
+        def repl(match):
+            cleaned, nodes = L.clean_pdf_artifacts_markup(match.group(2))
+            if cleaned != match.group(2):
+                changed[0] += 1
+            return match.group(1) + cleaned + match.group(3)
+
+        new_text = ncx_re.sub(repl, text)
+        if new_text != text:
+            book.write_text(resolved[0], new_text)
+            total += changed[0]
+            log_add(
+                log,
+                "[pdf-artifacts] %s：清理 %d 个目录条目"
+                % (resolved[0], changed[0]),
+            )
+
     if total:
         book.reload_docs()
     return total
@@ -1701,15 +1793,19 @@ def write_epub(book: L.EpubBook, output_path: str) -> None:
 
 
 def parse_fixes(value: str):
-    if value == "safe":
-        return set(SAFE_FIXES)
-    if value == "all":
-        return set(ALL_FIXES)
     keys = {part.strip() for part in value.split(",") if part.strip()}
+    result = set()
+    if "safe" in keys:
+        result |= set(SAFE_FIXES)
+        keys.discard("safe")
+    if "all" in keys:
+        result |= set(ALL_FIXES)
+        keys.discard("all")
     unknown = keys - set(ALL_FIXES)
     if unknown:
         raise SystemExit("未知修复项：%s\n可用：%s" % (", ".join(sorted(unknown)), ", ".join(ALL_FIXES)))
-    return keys
+    result |= keys
+    return result
 
 
 def default_output(input_path: str) -> str:
@@ -1832,6 +1928,10 @@ def main(argv=None) -> int:
             fix_encoding(book, log)
         if "entities" in fixes:
             fix_entities(book, log)
+        if "cjk-spaces" in fixes:
+            fix_cjk_spaces(book, log)
+        if "pdf-artifacts" in fixes:
+            fix_pdf_artifacts(book, log)
         if "resources" in fixes:
             fix_resources(book, log)
         if "footnotes" in fixes:
@@ -1862,7 +1962,7 @@ def main(argv=None) -> int:
         def _counts_line(label, counts):
             return (
                 "%s：私有注释 %d / 编号注释 %d / 内联注释 %d / 注图标 %d / "
-                "广告页 %d / noteref %d / footnote %d"
+                "广告页 %d / 中文空格 %d / PDF痕迹 %d / noteref %d / footnote %d"
                 % (
                     label,
                     counts.get("private_notes", 0),
@@ -1870,6 +1970,8 @@ def main(argv=None) -> int:
                     counts.get("inline_notes", 0),
                     counts.get("note_icons", 0),
                     counts.get("ad_pages", 0),
+                    counts.get("cjk_spaces", 0),
+                    counts.get("pdf_artifacts", 0),
                     counts.get("noterefs", 0),
                     counts.get("footnotes", 0),
                 )

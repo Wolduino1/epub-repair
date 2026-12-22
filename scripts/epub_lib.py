@@ -79,7 +79,7 @@ SUP_ICON_RE = re.compile(
     re.S | re.I,
 )
 
-CJK_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
+CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 KANA_RE = re.compile(r"[぀-ヿ]")
 HANGUL_RE = re.compile(r"[가-힯]")
 LATIN_RE = re.compile(r"[A-Za-z]")
@@ -120,6 +120,457 @@ def normalize_space(value: str) -> str:
 def strip_tags(value: str) -> str:
     value = re.sub(r"<[^>]+>", " ", value or "")
     return normalize_space(html_module.unescape(value))
+
+
+# --- CJK spacing cleanup (PDF-conversion artefacts) -------------------------
+# PDF text extraction often keeps the visual line-wrap space inside a Chinese
+# word: "周 围", "他 的", "飘 扬", "。 一个人类". The rules below remove only
+# whitespace that is clearly adjacent to Han text/punctuation; they never
+# touch spaces between Latin words or between Latin and Han text.
+
+TAG_SPLIT_RE = re.compile(r"(<!--.*?-->|<[^>]+>)", re.S)
+_CJK_CHAR = r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
+_CJK_PUNCT = r"[，。、；：？！（）【】《》「」『』“”‘’]"
+_CJK_SP = r"[ \t\u00a0]"
+
+CJK_SPACE_RULES = [
+    # 周 围 -> 周围
+    (re.compile(r"(%s)%s+(?=%s)" % (_CJK_CHAR, _CJK_SP, _CJK_CHAR)), r"\1"),
+    # 他 的， -> 他的， / 。 一个 -> 。一个 / 称为 “孩子” -> 称为“孩子”
+    (re.compile(r"(%s)%s+(?=%s)" % (_CJK_CHAR, _CJK_SP, _CJK_PUNCT)), r"\1"),
+    (re.compile(r"(%s)%s+(?=%s)" % (_CJK_PUNCT, _CJK_SP, _CJK_CHAR)), r"\1"),
+    # ？ ” -> ？” / 。” “ -> 。”“ (space between two Chinese punctuation marks)
+    (re.compile(r"(%s)%s+(?=%s)" % (_CJK_PUNCT, _CJK_SP, _CJK_PUNCT)), r"\1"),
+    # ASCII ! ? , . ; : immediately before a Chinese closing quote:
+    # 好冷啊!! ” -> 好冷啊!!”  (the !! itself is preserved)
+    (re.compile(r"([!?.,;:])%s+(?=[”’])" % _CJK_SP), r"\1"),
+    # “ 冈特格瑞姆 -> “冈特格瑞姆 / “ Triple -> “Triple
+    (re.compile(r"([“‘（【《「『])%s+(?=\S)" % _CJK_SP), r"\1"),
+    # 卡辛 · 库 · 卡拉斯 -> 卡辛·库·卡拉斯
+    (re.compile(r"(%s)%s+(?=[·•‧・])" % (_CJK_CHAR, _CJK_SP)), r"\1"),
+    (re.compile(r"([·•‧・])%s+(?=%s)" % (_CJK_SP, _CJK_CHAR)), r"\1"),
+    # Straight double quote next to Han text: " 她 -> "她
+    (re.compile(r"(%s)%s+(?=\")" % (_CJK_CHAR, _CJK_SP)), r"\1"),
+    (re.compile(r"\"%s+(?=%s)" % (_CJK_SP, _CJK_CHAR)), '"'),
+    # 7 英尺 -> 7英尺 / 地面 200 -> 地面200
+    (re.compile(r"([0-9])%s+(?=%s)" % (_CJK_SP, _CJK_CHAR)), r"\1"),
+    (re.compile(r"(%s)%s+(?=[0-9])" % (_CJK_CHAR, _CJK_SP)), r"\1"),
+]
+
+CJK_CJK_SPACE_RE = re.compile(
+    r"%s%s+(?=%s)" % (_CJK_CHAR, _CJK_SP, _CJK_CHAR)
+)
+
+
+def clean_cjk_spaces(text: str) -> str:
+    """Remove PDF-wrap spaces inside Chinese text, leaving markup untouched."""
+    for pattern, replacement in CJK_SPACE_RULES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def clean_cjk_spaces_markup(markup: str) -> tuple:
+    """Apply clean_cjk_spaces to text nodes of an XHTML document.
+
+    Returns (new_markup, changed_text_node_count). Tags, attributes, ids and
+    hrefs are copied through unchanged.
+    """
+    parts = TAG_SPLIT_RE.split(markup or "")
+    changed = 0
+    out = []
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("<"):
+            out.append(part)
+            continue
+        cleaned = clean_cjk_spaces(part)
+        if cleaned != part:
+            changed += 1
+        out.append(cleaned)
+    return "".join(out), changed
+
+
+def count_cjk_cjk_spaces(markup: str) -> int:
+    total = 0
+    for part in TAG_SPLIT_RE.split(markup or ""):
+        if not part or part.startswith("<"):
+            continue
+        total += len(CJK_CJK_SPACE_RE.findall(part))
+    return total
+
+
+# --- broader PDF-conversion artefacts ---------------------------------------
+# Dashes, ellipses, ASCII punctuation in Chinese context, mixed middle dots,
+# straight quotes and reversed curly quotes. Applied only when the user runs
+# --fix pdf-artifacts; kept opt-in because some books deliberately mix styles.
+
+_ENTITY_RE = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9A-Fa-f]+);")
+_PROTECTED_RE = re.compile(
+    r"(<!--.*?-->|<[^>]+>|&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9A-Fa-f]+);)",
+    re.S,
+)
+_CJK_OR_QUOTE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff。！？…—，、；：”“‘’（）【】《》]"
+)
+_ASCII_TO_FW = {",": "，", "?": "？", "!": "！", ":": "：", ";": "；"}
+
+_CJK_PUNCT_NO_QUOTE = re.compile(
+    r"[。！？…—，、；：（）【】《》」』]"
+)
+
+
+def _has_chinese_punct_context(text: str, i: int, ch: str) -> bool:
+    """Decide whether an ASCII mark at i sits in Chinese text.
+
+    A Chinese quotation mark only counts when the character just beyond it is
+    Han or Chinese punctuation, so English citations such as `1988”, 164` are
+    not rewritten.
+    """
+    prev = text[i - 1] if i > 0 else ""
+    nxt = text[i + 1] if i + 1 < len(text) else ""
+    if prev and (CJK_RE.match(prev) or _CJK_PUNCT_NO_QUOTE.match(prev)):
+        return True
+    if nxt and (CJK_RE.match(nxt) or _CJK_PUNCT_NO_QUOTE.match(nxt)):
+        return True
+    if ch in "!?" and prev and prev in "“”‘’":
+        j = i - 2
+        while j >= 0 and text[j] in " \t\u00a0":
+            j -= 1
+        if j >= 0 and (
+            CJK_RE.match(text[j]) or _CJK_PUNCT_NO_QUOTE.match(text[j])
+        ):
+            return True
+    if ch in "!?" and nxt and nxt in "“”‘’":
+        j = i + 2
+        while j < len(text) and text[j] in " \t\u00a0":
+            j += 1
+        if j < len(text) and (
+            CJK_RE.match(text[j]) or _CJK_PUNCT_NO_QUOTE.match(text[j])
+        ):
+            return True
+    return False
+
+
+_QUOTE_OPEN_BOUNDARY = "。！？…—，、；："
+_QUOTE_OPEN_BRACKET = "“‘（【《「『"
+_QUOTE_CLOSE_BOUNDARY = "。！？…”’—"
+
+_DASH_ARTIFACT_RE = re.compile(
+    r"[—–\-ー]{2,}|[—–ー][ \t\u00a0]+(?=[—–ー])|ー[ \t\u00a0]+一|ー"
+    r"|(?<![唯逐统单])一一(?!个|块|展示|列举|对应|说明|介绍|罗列|排开|道来|细数)"
+)
+_ELLIPSIS_ARTIFACT_RE = re.compile(r"[.…]{2,}|(?<!…)…(?!…)")
+_MIDDOT_ARTIFACT_RE = re.compile(
+    r"(?<=%s)[•・‧](?=%s)" % (_CJK_CHAR, _CJK_CHAR)
+)
+
+
+def _protected_parts(markup: str):
+    for part in _PROTECTED_RE.split(markup or ""):
+        if not part:
+            continue
+        protected = part.startswith("<") or _ENTITY_RE.fullmatch(part) is not None
+        yield part, not protected
+
+
+def _normalize_pdf_dashes(text: str) -> str:
+    text = re.sub(r"([—–\-ー])%s+(?=[—–\-ー])" % _CJK_SP, r"\1", text)
+    text = re.sub(r"ー%s+一" % _CJK_SP, "——", text)
+    text = re.sub(r"[—–\-ー]{2,}", "——", text)
+    text = text.replace("ー", "—")
+    # PDF sometimes turns an em dash into two Chinese 一 characters. Skip the
+    # common legitimate uses (唯一一个, 一一展示…).
+    return re.sub(
+        r"(?<![唯逐统单])一一(?!个|块|展示|列举|对应|说明|介绍|罗列|排开|道来|细数)",
+        "——",
+        text,
+    )
+
+
+def _normalize_pdf_ellipsis(text: str) -> str:
+    text = re.sub(r"[.…]{2,}", "……", text)
+    return re.sub(r"(?<!…)…(?!…)", "……", text)
+
+
+def _normalize_pdf_middots(text: str) -> str:
+    return _MIDDOT_ARTIFACT_RE.sub("·", text)
+
+
+def _has_sentence_neighbor(text: str, i: int) -> bool:
+    """True when ! or ? is next to another sentence-ending mark.
+
+    Sequences such as "!!", "??", "？！" and "！?" are often expressive in
+    fiction, not PDF artefacts. They are reported but never rewritten.
+    """
+    j = i - 1
+    while j >= 0 and text[j] in " \t\u00a0":
+        j -= 1
+    if j >= 0 and text[j] in "!?！？":
+        return True
+    j = i + 1
+    while j < len(text) and text[j] in " \t\u00a0":
+        j += 1
+    return j < len(text) and text[j] in "!?！？"
+
+
+def _normalize_pdf_punctuation(text: str) -> str:
+    out = []
+    length = len(text)
+    for i, ch in enumerate(text):
+        prev = text[i - 1] if i > 0 else ""
+        nxt = text[i + 1] if i + 1 < length else ""
+        if ch in _ASCII_TO_FW and _has_chinese_punct_context(text, i, ch):
+            if ch in "!?" and _has_sentence_neighbor(text, i):
+                out.append(ch)
+                continue
+            out.append(_ASCII_TO_FW[ch])
+            continue
+        if ch == "." and prev and CJK_RE.match(prev):
+            if not nxt or not re.match(r"[.0-9A-Za-z]", nxt):
+                out.append("。")
+                continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _quote_context(text: str, i: int) -> dict:
+    prev = text[i - 1] if i > 0 else ""
+    nxt = text[i + 1] if i + 1 < len(text) else ""
+    return {
+        "prev_space": prev == "" or prev in "\r\n\t ",
+        "prev_bound": bool(prev)
+        and prev in _QUOTE_OPEN_BOUNDARY + _QUOTE_OPEN_BRACKET,
+        "prev_text": bool(CJK_RE.match(prev) or prev.isalnum()),
+        "next_space": nxt == "" or nxt in "\r\n\t ",
+        "next_text": bool(CJK_RE.match(nxt) or nxt.isalnum()),
+        "next_punct": nxt in _QUOTE_CLOSE_BOUNDARY,
+        "start": prev == "",
+        "end": nxt == "",
+    }
+
+
+def _open_quote_cost(ch: str, ctx: dict) -> float:
+    cost = {'“': 0.0, '”': 1.3, '"': 0.35}[ch]
+    if ctx["prev_space"]:
+        pass
+    elif ctx["prev_bound"]:
+        cost += 0.15
+    elif ctx["prev_text"]:
+        cost += 0.7
+    else:
+        cost += 0.5
+    if ctx["end"]:
+        cost += 1.4
+    elif ctx["next_space"]:
+        cost += 0.8
+    elif not ctx["next_text"]:
+        cost += 0.2
+    return cost
+
+
+def _close_quote_cost(ch: str, ctx: dict) -> float:
+    cost = {'”': 0.0, '“': 1.3, '"': 0.35}[ch]
+    if ctx["prev_text"] or ctx["prev_bound"]:
+        cost += 0.05
+    elif ctx["start"]:
+        cost += 1.8
+    elif ctx["prev_space"]:
+        cost += 1.2
+    else:
+        cost += 0.6
+    if ctx["next_space"] or ctx["next_punct"]:
+        pass
+    elif ctx["next_text"]:
+        cost += 0.15
+    else:
+        cost += 0.4
+    return cost
+
+
+def _normalize_double_quotes(text: str) -> str:
+    positions = [i for i, ch in enumerate(text) if ch in '“”"']
+    n = len(positions)
+    if n == 0:
+        return text
+    if n == 1:
+        i = positions[0]
+        if i == 0:
+            new = "“"
+        elif i == len(text) - 1:
+            new = "”"
+        else:
+            ctx = _quote_context(text, i)
+            new = (
+                "“"
+                if _open_quote_cost(text[i], ctx) <= _close_quote_cost(text[i], ctx)
+                else "”"
+            )
+        return text[:i] + new + text[i + 1 :]
+
+    inf = float("inf")
+    dp = [[inf, inf] for _ in range(n)]
+    back = [[-1, -1] for _ in range(n)]
+    for j, i in enumerate(positions):
+        ctx = _quote_context(text, i)
+        open_cost = _open_quote_cost(text[i], ctx)
+        close_cost = _close_quote_cost(text[i], ctx)
+        if j == 0:
+            dp[j][0] = open_cost + 0.6
+            dp[j][1] = close_cost
+            continue
+        for label, cost in ((0, open_cost), (1, close_cost)):
+            best = inf
+            best_prev = -1
+            for prev in (0, 1):
+                value = (
+                    dp[j - 1][prev]
+                    + (0.0 if prev != label else 0.9)
+                    + cost
+                )
+                if value < best:
+                    best = value
+                    best_prev = prev
+            dp[j][label] = best
+            back[j][label] = best_prev
+
+    last = 0 if dp[-1][0] + 0.6 < dp[-1][1] else 1
+    labels = [0] * n
+    labels[-1] = last
+    for j in range(n - 1, 0, -1):
+        labels[j - 1] = back[j][labels[j]]
+    chars = list(text)
+    for j, i in enumerate(positions):
+        chars[i] = "“" if labels[j] == 0 else "”"
+    return "".join(chars)
+
+
+def _normalize_single_quotes(text: str) -> str:
+    def pair_repl(match):
+        inner = match.group(1)
+        if CJK_RE.search(inner):
+            return "‘" + inner + "’"
+        return match.group(0)
+
+    text = re.sub(r"'([^'\r\n]{1,40})'", pair_repl, text)
+    chars = list(text)
+    for i, ch in enumerate(chars):
+        if ch != "'":
+            continue
+        prev = chars[i - 1] if i > 0 else ""
+        nxt = chars[i + 1] if i + 1 < len(chars) else ""
+        if prev and (CJK_RE.match(prev) or prev in "。！？…”’"):
+            chars[i] = "’"
+        elif (nxt and CJK_RE.match(nxt)) or (prev and prev in "“‘（【《「『"):
+            chars[i] = "‘"
+    return "".join(chars)
+
+
+def clean_pdf_artifacts(text: str) -> str:
+    """Clean PDF-conversion artefacts in a plain text node or NCX label."""
+    text = _normalize_pdf_dashes(text)
+    text = _normalize_pdf_ellipsis(text)
+    # Remove spaces before normalising middle dots so "卡辛 • 库" becomes
+    # 卡辛·库 instead of keeping the bullet glyph.
+    text = clean_cjk_spaces(text)
+    text = _normalize_pdf_middots(text)
+    text = clean_cjk_spaces(text)
+    # Normalise quotes before ASCII punctuation so that a mark such as
+    # "dad!" (ASCII quote) is seen next to a Chinese closing quote and can be
+    # converted safely.
+    text = _normalize_double_quotes(text)
+    text = _normalize_single_quotes(text)
+    text = _normalize_pdf_punctuation(text)
+    text = clean_cjk_spaces(text)
+    text = re.sub(r"(%s)%s+(?=——)" % (_CJK_CHAR, _CJK_SP), r"\1", text)
+    text = re.sub(r"(——)%s+(?=%s)" % (_CJK_SP, _CJK_CHAR), r"\1", text)
+    return clean_cjk_spaces(text)
+
+
+def clean_pdf_artifacts_markup(markup: str) -> tuple:
+    out = []
+    changed = 0
+    for part, is_text in _protected_parts(markup):
+        if not is_text:
+            out.append(part)
+            continue
+        cleaned = clean_pdf_artifacts(part)
+        if cleaned != part:
+            changed += 1
+        out.append(cleaned)
+    return "".join(out), changed
+
+
+def _count_abnormal_matches(pattern, part: str, good: str) -> int:
+    return sum(1 for match in pattern.finditer(part) if match.group(0) != good)
+
+
+def _ascii_punct_artifact_at(part: str, i: int) -> bool:
+    ch = part[i]
+    prev = part[i - 1] if i > 0 else ""
+    nxt = part[i + 1] if i + 1 < len(part) else ""
+    if ch == ".":
+        return bool(
+            prev
+            and CJK_RE.match(prev)
+            and not (nxt and re.match(r"[.0-9A-Za-z]", nxt))
+        )
+    if ch in "!?" and _has_sentence_neighbor(part, i):
+        return False
+    return _has_chinese_punct_context(part, i, ch)
+
+
+def _first_artifact_span(part: str):
+    for match in _DASH_ARTIFACT_RE.finditer(part):
+        if match.group(0) != "——":
+            return match.start(), match.end()
+    for match in _ELLIPSIS_ARTIFACT_RE.finditer(part):
+        if match.group(0) != "……":
+            return match.start(), match.end()
+    match = _MIDDOT_ARTIFACT_RE.search(part)
+    if match:
+        return match.start(), match.end()
+    for match in re.finditer(r"[,?!:;.]", part):
+        if _ascii_punct_artifact_at(part, match.start()):
+            return match.start(), match.end()
+    if CJK_RE.search(part):
+        match = re.search(r"[\"']", part)
+        if match:
+            return match.start(), match.end()
+    return None
+
+
+def pdf_artifact_counts_markup(markup: str) -> Dict[str, int]:
+    counts = {"dash": 0, "ellipsis": 0, "punct": 0, "middot": 0, "quotes": 0}
+    for part, is_text in _protected_parts(markup):
+        if not is_text:
+            continue
+        counts["dash"] += _count_abnormal_matches(
+            _DASH_ARTIFACT_RE, part, "——"
+        )
+        counts["ellipsis"] += _count_abnormal_matches(
+            _ELLIPSIS_ARTIFACT_RE, part, "……"
+        )
+        counts["middot"] += len(_MIDDOT_ARTIFACT_RE.findall(part))
+        for match in re.finditer(r"[,?!:;.]", part):
+            if _ascii_punct_artifact_at(part, match.start()):
+                counts["punct"] += 1
+        if CJK_RE.search(part):
+            counts["quotes"] += part.count('"') + part.count("'")
+    return counts
+
+
+def pdf_artifact_snippet(markup: str) -> str:
+    for part, is_text in _protected_parts(markup):
+        if not is_text:
+            continue
+        span = _first_artifact_span(part)
+        if not span:
+            continue
+        start = max(0, span[0] - 10)
+        end = min(len(part), span[1] + 15)
+        return part[start:end].strip()
+    return ""
 
 
 def escape_text(value: str) -> str:
@@ -970,7 +1421,7 @@ PROFILE_PREFIXES = {
     ),
     "encoding": ("ENC-", "XML-ENTITY", "XML-PARSE"),
     "toc": ("NAV-", "NCX-", "OPF-SPINE", "LINK-DANGLING", "ID-DUPLICATE"),
-    "layout": ("CSS-", "RESOURCE-", "LINK-", "OPF-METADATA", "PAGE-"),
+    "layout": ("CSS-", "RESOURCE-", "LINK-", "OPF-METADATA", "PAGE-", "TEXT-"),
 }
 
 PROFILE_LABELS = {
@@ -999,6 +1450,9 @@ class Analyzer:
             "note_icons": 0,
             "inline_notes": 0,
             "ad_pages": 0,
+            "cjk_spaces": 0,
+            "pdf_artifacts": 0,
+            "punct_ambiguous": 0,
         }
         self._noteref_targets: set = set()
         self._footnote_ids: List[Tuple[str, str]] = []
@@ -1046,6 +1500,9 @@ class Analyzer:
         self._check_numbered_notes()
         self._check_note_icons()
         self._check_ads()
+        self._check_cjk_spaces()
+        self._check_pdf_artifacts()
+        self._check_ambiguous_punctuation()
         self._check_css()
         self._check_orphans()
 
@@ -1981,6 +2438,114 @@ class Analyzer:
                 % (self.book.path, ",".join(remove_hrefs))
             )
 
+    def _check_cjk_spaces(self) -> None:
+        total = 0
+        files: List[str] = []
+        sample = ""
+        for doc in self.book.ordered_docs():
+            count = count_cjk_cjk_spaces(doc.text)
+            if not count:
+                continue
+            total += count
+            if doc.rel not in files:
+                files.append(doc.rel)
+            if not sample:
+                for part in TAG_SPLIT_RE.split(doc.text):
+                    if not part or part.startswith("<"):
+                        continue
+                    match = CJK_CJK_SPACE_RE.search(part)
+                    if match:
+                        start = max(0, match.start() - 10)
+                        end = min(len(part), match.end() + 10)
+                        sample = part[start:end].strip()
+                        break
+        self.counts["cjk_spaces"] = total
+        # 18–20 hits can be legitimate headings ("中文版序 五段旅程", "结 论");
+        # only a systematic amount points to PDF line-wrap artefacts.
+        if total >= 50:
+            self._issue(
+                "TEXT-CJK-SPACE",
+                "warning",
+                "中文词语中间有大量多余空格，像 PDF 转换的换行残留。",
+                file=files[0] if files else "",
+                repair="cjk-spaces",
+                evidence="%d 处；例：%s" % (total, sample),
+                count=total,
+            )
+            finding = self.issues.get("TEXT-CJK-SPACE")
+            if finding:
+                for rel in files[1:]:
+                    if rel not in finding.files:
+                        finding.files.append(rel)
+
+    def _check_pdf_artifacts(self) -> None:
+        totals = {"dash": 0, "ellipsis": 0, "punct": 0, "middot": 0, "quotes": 0}
+        files: List[str] = []
+        sample = ""
+        for doc in self.book.ordered_docs():
+            counts = pdf_artifact_counts_markup(doc.text)
+            if not sum(counts.values()):
+                continue
+            for key, value in counts.items():
+                totals[key] += value
+            if doc.rel not in files:
+                files.append(doc.rel)
+            if not sample:
+                sample = pdf_artifact_snippet(doc.text)
+        total = sum(totals.values())
+        self.counts["pdf_artifacts"] = total
+        if total >= 20:
+            detail = "/".join(
+                "%s %d" % (key, value) for key, value in totals.items() if value
+            )
+            self._issue(
+                "TEXT-PDF-ARTIFACT",
+                "warning",
+                "检测到 PDF 转换残留的标点、破折号、省略号、间隔号或直引号。",
+                file=files[0] if files else "",
+                repair="pdf-artifacts",
+                evidence="%d 处（%s）；例：%s" % (total, detail, sample),
+                count=total,
+            )
+            finding = self.issues.get("TEXT-PDF-ARTIFACT")
+            if finding:
+                for rel in files[1:]:
+                    if rel not in finding.files:
+                        finding.files.append(rel)
+
+    def _check_ambiguous_punctuation(self) -> None:
+        pattern = re.compile(r"[!?！？](?:[ \t\u00a0]*[!?！？])+")
+        total = 0
+        files: List[str] = []
+        sample = ""
+        for doc in self.book.ordered_docs():
+            for part, is_text in _protected_parts(doc.text):
+                if not is_text:
+                    continue
+                for match in pattern.finditer(part):
+                    total += 1
+                    if doc.rel not in files:
+                        files.append(doc.rel)
+                    if not sample:
+                        start = max(0, match.start() - 10)
+                        end = min(len(part), match.end() + 10)
+                        sample = part[start:end].strip()
+        self.counts["punct_ambiguous"] = total
+        if total:
+            self._issue(
+                "TEXT-PUNCT-AMBIG",
+                "info",
+                "存在连续/混用的感叹号或问号（如 !!、？！、！?），可能是有意表达；未自动改写，请对照 PDF 或人工确认。",
+                file=files[0] if files else "",
+                evidence="%d 处；例：%s" % (total, sample),
+                count=total,
+            )
+            finding = self.issues.get("TEXT-PUNCT-AMBIG")
+            if finding:
+                for rel in files[1:]:
+                    if rel not in finding.files:
+                        finding.files.append(rel)
+
     def _check_orphans(self) -> None:
         footnote_ids = set(self._footnote_ids)
         for rel, item_id in footnote_ids:
@@ -2074,10 +2639,10 @@ class Analyzer:
             return "encoding"
         if any(code.startswith(("NAV-", "NCX-", "OPF-SPINE")) for code in self.issues):
             return "toc"
-        if any(code.startswith(("RESOURCE-", "LINK-CASE", "CSS-")) for code in self.issues):
-            return "layout"
         if any(code.startswith("NOTE-") for code in self.issues):
             return "footnote"
+        if any(code.startswith(("RESOURCE-", "LINK-CASE", "CSS-", "TEXT-")) for code in self.issues):
+            return "layout"
         if any(code.startswith("PAGE-") for code in self.issues):
             return "layout"
         return "deep"
@@ -2144,6 +2709,8 @@ class Report:
             "note_icons": counts.get("note_icons", 0),
             "inline_notes": counts.get("inline_notes", 0),
             "ad_pages": counts.get("ad_pages", 0),
+            "cjk_spaces": counts.get("cjk_spaces", 0),
+            "pdf_artifacts": counts.get("pdf_artifacts", 0),
             "errors": self.errors,
             "warnings": self.warnings,
             "infos": self.infos,
@@ -2191,6 +2758,10 @@ class Report:
             )
         if stats["ad_pages"]:
             lines.append("- 疑似广告页：%s 个" % stats["ad_pages"])
+        if stats["cjk_spaces"]:
+            lines.append("- 中文词间多余空格：%s 处" % stats["cjk_spaces"])
+        if stats["pdf_artifacts"]:
+            lines.append("- 其他 PDF 转换痕迹：%s 处" % stats["pdf_artifacts"])
         lines.append(
             "- 剖面：%s（%s）"
             % (stats["profile_label"], stats["profile"])
