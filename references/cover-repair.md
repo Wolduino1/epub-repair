@@ -18,6 +18,14 @@ considered declared when the metadata `cover` id or a `cover-image` property
 resolves to an existing image file. A broken cover id is reported under
 `OPF-METADATA` with `repair="cover"`.
 
+`diagnose_epub.py` also reports `COVER-COMPAT` (warning, profile `layout`,
+`repair="cover"`) when the cover is declared **only** through the EPUB3
+`properties="cover-image"` attribute and there is no legacy `<meta name="cover"
+content="…"/>`. Apple Books reads the EPUB3 property, but 掌阅 iReader and some
+older reading engines only look for the legacy metadata (and often a cover page
+or `guide` reference), so the cover can appear in Apple Books while the iReader
+library shows a blank cover.
+
 If the book really has no plausible cover image, `COVER-MISSING` is still
 reported but remains report-only; the skill does not fabricate artwork.
 
@@ -43,7 +51,7 @@ library; no Pillow dependency.
 
 ## What `--fix cover` changes
 
-With a candidate image:
+For a book with no cover declaration, using the candidate image:
 
 1. Reuses its existing manifest item (or adds one if it was not listed).
 2. Adds `<meta name="cover" content="<item-id>"/>` to metadata (replacing a
@@ -58,8 +66,18 @@ With a candidate image:
 6. Adds or replaces `<guide><reference type="cover" href="cover.xhtml" …/>`
    with the path relative to the OPF directory.
 
-The operation is idempotent: a book with a valid cover declaration is left
-alone. It is **opt-in** (`--fix cover`, or `--fix safe,cover`), so ordinary
+For a book whose EPUB3 `cover-image` property is already valid (so Apple Books
+shows the cover but iReader does not), it keeps the existing image item and
+property, adds the missing legacy `<meta name="cover" content="<item-id>"/>`,
+and:
+
+- reuses an existing cover page if the `guide` cover reference or the first
+  spine document already displays the cover image — no extra page is added;
+- otherwise creates `cover.xhtml`, inserts it first in the spine, and adds the
+  `guide` cover reference, exactly as for a missing cover.
+
+The operation is idempotent: a book with a valid legacy cover declaration is
+left alone. It is **opt-in** (`--fix cover`, or `--fix safe,cover`), so ordinary
 repairs do not add extra pages unexpectedly.
 
 The original first-page content is not edited, so if the source already had an
@@ -99,6 +117,18 @@ with candidate `1/main-1.jpg`. After `--fix pdf-artifacts,cover`, the output has
 `cover.xhtml` first in the spine, `<meta name="cover" content="a1id4"/>`, and a
 `guide` cover reference; validation still passes with 0 errors. `1/main-1.jpg`
 is the first volume cover; other volumes' covers remain in their own pages.
+
+### EPUB3 cover-image only (iReader)
+
+《黑暗之路四部曲》 is an EPUB3 book with `<item href="cover.jpg" id="cover"
+media-type="image/jpeg" properties="cover-image"/>` in `content.opf`. There is
+no `<meta name="cover">`, no `guide`, and no cover page in the spine; `cover.jpg`
+is not referenced by any XHTML file. Apple Books shows the cover from the
+`cover-image` property, while 掌阅 iReader does not. Diagnosis now reports
+`COVER-COMPAT` with `cover.jpg` (422×714) as the declared image; `--fix cover`
+writes `<meta name="cover" content="cover"/>`, `cover.xhtml` first in the spine
+that displays `cover.jpg`, and a `guide` cover reference, while keeping the
+EPUB3 `cover-image` property.
 
 ## Limitations
 

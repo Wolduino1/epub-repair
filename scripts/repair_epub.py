@@ -485,21 +485,64 @@ def _cover_page_xhtml(language: str, title: str, image_href: str) -> str:
     )
 
 
+def _existing_cover_page(book: L.EpubBook, image_rel: str) -> str:
+    """Return an existing cover XHTML page, if the guide or first spine has one."""
+    for ref in L.guide_references(book):
+        if ref.get("type") != "cover" or not ref.get("href"):
+            continue
+        resolved = book.resolve(book.opf_path, ref["href"])
+        if (
+            resolved is not None
+            and book.exists(resolved[0])
+            and resolved[0].lower().endswith((".xhtml", ".html", ".htm"))
+        ):
+            return resolved[0]
+    for idref in book.spine[:1]:
+        item = book.manifest_item(idref)
+        if item is None:
+            continue
+        resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+        if resolved is None:
+            continue
+        rel = resolved[0]
+        doc = book.docs.get(rel)
+        if doc is None:
+            continue
+        refs = L._doc_image_refs(book, rel, doc.text)
+        if refs and refs[0][0] == image_rel:
+            return rel
+    return ""
+
+
 def fix_cover(book: L.EpubBook, log) -> int:
     """Declare a cover image, add a cover page, and set meta/guide metadata."""
     if book.opf_parse_error:
         log_add(log, "[cover] 跳过：OPF 不是良构 XML")
         return 0
-    if L.declared_cover_item(book) is not None:
-        return 0
-
-    candidate = L.find_cover_image(book)
-    if candidate is None:
-        log_add(log, "[cover] 未找到可自动识别的封面图片，跳过")
-        return 0
-
-    image_rel = str(candidate["rel"])
-    image_id = str(candidate.get("item_id") or "")
+    declared = L.declared_cover_item(book)
+    existing_page = ""
+    if declared is not None:
+        if L.has_legacy_cover_meta(book):
+            return 0
+        image_id = str(declared.get("id") or "")
+        resolved = book.resolve(book.opf_path, str(declared.get("href") or ""))
+        if not image_id or resolved is None:
+            log_add(log, "[cover] 跳过：已声明的封面图片无法解析")
+            return 0
+        image_rel = resolved[0]
+        candidate = {
+            "rel": image_rel,
+            "item_id": image_id,
+            "source": "declared",
+        }
+        existing_page = _existing_cover_page(book, image_rel)
+    else:
+        candidate = L.find_cover_image(book)
+        if candidate is None:
+            log_add(log, "[cover] 未找到可自动识别的封面图片，跳过")
+            return 0
+        image_rel = str(candidate["rel"])
+        image_id = str(candidate.get("item_id") or "")
     opf = book.opf_text
 
     if not image_id:
@@ -536,6 +579,16 @@ def fix_cover(book: L.EpubBook, log) -> int:
 
     if (book.version or "").startswith("3"):
         opf, _ = ensure_item_property(opf, image_id, "cover-image")
+
+    if existing_page:
+        book.write_text(book.opf_path, opf)
+        book._parse_opf()
+        log_add(
+            log,
+            "[cover] 兼容封面：已有封面页 %s，补充 <meta name=\"cover\" "
+            "content=\"%s\"/>（图片 %s）" % (existing_page, image_id, image_rel),
+        )
+        return 1
 
     cover_rel = _unique_package_path(book, "cover.xhtml")
     cover_href = rel_href_from_dir(book.opf_dir, cover_rel)

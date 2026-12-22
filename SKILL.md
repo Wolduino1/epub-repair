@@ -1,7 +1,7 @@
 ---
 name: epub-repair
-description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, PDF-conversion artefacts (extra spaces inside Chinese words, ----/ーー dashes, ASCII punctuation, mismatched quotes), dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, missing cover metadata (Apple Books shows no cover), and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, PDF 转换, 中文空格, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
-version: 1.5.0
+description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, PDF-conversion artefacts (extra spaces inside Chinese words, ----/ーー dashes, ASCII punctuation, mismatched quotes), dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, missing cover metadata or EPUB3-only cover metadata that older readers ignore (Apple Books/iReader show no cover), and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, PDF 转换, 中文空格, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
+version: 1.5.1
 compatibility: Core repair is Python 3.9+ standard library only. The optional Simplified/Traditional converter needs OpenCC (`opencc-python-reimplemented`); EPUBCheck is optional and installs only with user consent.
 ---
 
@@ -41,19 +41,22 @@ Never re-ask information already present in the prompt.
 **Q1. 你在哪个阅读器/设备上遇到问题？**（可选，用于真机验证）
 - Apple Books / 掌阅 iReader / Kindle / Thorium / 其他
 
-**Q2. 具体是什么现象？**（症状已说清时省略）
-- A. 完全打不开 / 导入失败
-- B. 能打开，但注释点了没反应
-- C. 能打开，但注释弹黑框 / 显示异常
-- D. 乱码、缺字
-- E. 目录、排版、图片异常
-- F. 数字注释跳转到错误位置（例如都跳回章首）
-- G. 注释图标被打开成图片，而不是链接
-- H. 广告 / 重复页
-- I. 存在 PDF 转换痕迹（异常空格如“周 围”、`----`/`ーー`、引号不配对等）
-- J. 书库/阅读器不显示封面（例如 Apple Books 书库里没有封面）
+**Q2. 具体是什么现象？**（可多选；症状已说清时省略）
+- **打开与显示**
+  - A. 完全打不开 / 导入失败
+  - B. 乱码、缺字
+  - C. 目录、排版、图片异常
+  - D. 书库/阅读器不显示封面（例如 Apple Books、掌阅 iReader）
+- **注释与跳转**
+  - E. 注释点了没反应
+  - F. 注释弹黑框 / 显示异常
+  - G. 数字注释跳转到错误位置（例如都跳回章首）
+  - H. “注”图标被打开成图片，而不是链接
+- **内容清理**
+  - I. 广告 / 重复页
+  - J. 存在 PDF 转换痕迹（异常空格如“周 围”、`----`/`ーー`、引号不配对等）
 
-If the user chooses I, also ask for the original PDF (or a screenshot of the
+If the user chooses J, also ask for the original PDF (or a screenshot of the
 affected page) so ambiguous cases can be checked. It is fine if the PDF is not
 available (for example a z-library download); explain that rule-based cleanup
 can still run, but repeated/mixed punctuation such as `!!` or `？！` will be
@@ -84,6 +87,7 @@ python3 <skill-dir>/scripts/diagnose_epub.py book.epub --profile auto
 | Layout / images / fonts | `layout` | CSS, resources, case-mismatched paths, CJK spacing |
 | PDF conversion artefacts (spaces, dashes, punctuation, quotes) | `layout` | `TEXT-CJK-SPACE`, `TEXT-PDF-ARTIFACT`, `TEXT-PUNCT-AMBIG` |
 | No cover in the library (e.g. Apple Books) | `layout` | `COVER-MISSING` + candidate cover image |
+| Cover shows in Apple Books but not 掌阅 iReader | `layout` | `COVER-COMPAT` (EPUB3 `cover-image` only, no legacy `<meta name="cover">`) |
 | Unclear | `auto` | fingerprint, then the best profile |
 
 `auto` is the default. `--deep` shows everything; `--verbose` expands file
@@ -390,6 +394,7 @@ re-run the same repair blindly.
 | `NOTE-NOTEREF-TARGET` | noteref points at an element that is not a footnote | report only |
 | `CSS-TOOLTIP` | `content:attr(...)` tooltip / `.pcalibre1:hover` black box | `css` |
 | `COVER-MISSING` | no cover metadata, but a plausible cover image exists (or none found) | `cover` when a candidate exists |
+| `COVER-COMPAT` | EPUB3 `cover-image` only; no legacy `<meta name="cover">` (iReader may not show cover) | `cover` |
 | `OPF-VERSION` | EPUB2, or an unknown version | `epub3` |
 | `OPF-METADATA` | missing title/language/identifier/`dcterms:modified` | `epub3` / `metadata` |
 | `OPF-MANIFEST` | missing files, duplicate ids/hrefs | report only (case: `resources`) |
@@ -498,7 +503,8 @@ Apple Books / 掌阅各测一处；失败时把截图发回。
   document → filename containing `cover`); it does not create or edit artwork.
   If no candidate is found, `COVER-MISSING` stays report-only. The generated
   `cover.xhtml` is prepended to the spine without deleting an existing inline
-  cover image.
+  cover image. For EPUB3-only cover declarations it only adds the legacy
+  compatibility metadata and, when no cover page exists yet, a cover page.
 
 ## Files
 

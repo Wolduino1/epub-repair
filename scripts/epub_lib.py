@@ -1384,6 +1384,23 @@ def declared_cover_item(book: EpubBook) -> Optional[Dict[str, object]]:
     return None
 
 
+def has_legacy_cover_meta(book: EpubBook) -> bool:
+    """Return True when <meta name="cover"> points at an existing image."""
+    metadata = book.metadata or {}
+    cover_id = str(metadata.get("cover_id") or "").strip()
+    if not cover_id:
+        return False
+    item = book.manifest_item(cover_id)
+    if item is None:
+        return False
+    resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+    return (
+        resolved is not None
+        and book.exists(resolved[0])
+        and is_image_path(resolved[0], str(item.get("media_type") or ""))
+    )
+
+
 def _doc_image_refs(
     book: EpubBook, doc_rel: str, text: str
 ) -> List[Tuple[str, int, str]]:
@@ -2139,10 +2156,28 @@ class Analyzer:
         book = self.book
         if book.opf_parse_error:
             return
-        if declared_cover_item(book) is not None:
-            return
+        declared = declared_cover_item(book)
         metadata = book.metadata or {}
         metadata_cover = str(metadata.get("cover_id") or "").strip()
+        if declared is not None:
+            if metadata_cover or has_legacy_cover_meta(book):
+                return
+            resolved = book.resolve(
+                book.opf_path, str(declared.get("href") or "")
+            )
+            rel = resolved[0] if resolved is not None else str(declared.get("href") or "")
+            self._issue(
+                "COVER-COMPAT",
+                "warning",
+                "封面只通过 EPUB3 的 cover-image 属性声明，缺少旧阅读器使用的 "
+                "<meta name=\"cover\">、封面页和 guide 引用；掌阅 iReader 等"
+                "阅读器可能不显示封面。",
+                file=book.opf_path,
+                repair="cover",
+                evidence="封面图片：%s（item id=%s）"
+                % (rel, declared.get("id") or ""),
+            )
+            return
         property_cover = any(
             "cover-image" in str(item.get("properties") or "").split()
             for item in book.manifest

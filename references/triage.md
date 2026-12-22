@@ -19,19 +19,22 @@ Use the user's language. In Chinese:
 > 可选：你在哪个阅读器/设备上遇到问题？（Apple Books / 掌阅 iReader /
 > Kindle / Thorium / 其他）
 >
-> 仅在症状缺失时问：具体是什么现象？
+> 仅在症状缺失时问：具体是什么现象？（可多选）
+>    **打开与显示**
 >    A. 完全打不开 / 导入失败
->    B. 能打开，但注释点了没反应
->    C. 能打开，但注释弹黑框 / 显示异常
->    D. 乱码、缺字
->    E. 目录、排版、图片异常
->    F. 数字注释跳转到错误位置（例如都跳回章首）
->    G. 注释图标被打开成图片，而不是链接
->    H. 广告 / 重复页
->    I. 存在 PDF 转换痕迹（异常空格如“周 围”、`----`/`ーー`、引号不配对等）
->    J. 书库/阅读器不显示封面（例如 Apple Books 书库里没有封面）
+>    B. 乱码、缺字
+>    C. 目录、排版、图片异常
+>    D. 书库/阅读器不显示封面（例如 Apple Books、掌阅 iReader）
+>    **注释与跳转**
+>    E. 注释点了没反应
+>    F. 注释弹黑框 / 显示异常
+>    G. 数字注释跳转到错误位置（例如都跳回章首）
+>    H. “注”图标被打开成图片，而不是链接
+>    **内容清理**
+>    I. 广告 / 重复页
+>    J. 存在 PDF 转换痕迹（异常空格如“周 围”、`----`/`ーー`、引号不配对等）
 >
-> 若选 I，再问用户是否有原 PDF（或相关页面的截图）可用于核对；若没有（如
+> 若选 J，再问用户是否有原 PDF（或相关页面的截图）可用于核对；若没有（如
 > z-library 下载本），说明仍会执行规则清理，但 `!!`、`？！` 等重复/混用标点
 > 不会自动改写，只报告供人工确认。
 >
@@ -54,6 +57,7 @@ usually means calibre; an OPF `generator` meta often names the producer.
 | “乱码”“方框”“缺字” | `encoding` | Charset or entity problem |
 | “PDF 转换痕迹”“中文词中间多空格”“引号不配对” | `layout` | `TEXT-CJK-SPACE`, `TEXT-PDF-ARTIFACT`; `--fix pdf-artifacts` |
 | “Apple Books 没有封面”“书库不显示封面” | `layout` | `COVER-MISSING`; opt-in `--fix cover` |
+| “Apple Books 有封面，但 iReader/掌阅不显示” | `layout` | `COVER-COMPAT`; opt-in `--fix cover` |
 | “目录点不进去”“跳转错位” | `toc` | nav/NCX/spine/anchors |
 | “排版乱了”“图片不显示” | `layout` | CSS/resources/case paths |
 | “就是感觉不对” | `auto` | Fingerprint decides |
@@ -77,6 +81,7 @@ Screenshots answer “what does the reader do?”, not “what is in the file?�
 | A black rectangle on hover/tap | CSS `content:attr(...)` + black background |
 | Chinese words with a gap inside (`周 围`, `他 的`) | PDF line-wrap space; `TEXT-CJK-SPACE` |
 | Book opens, but library shows a blank/generic cover | No cover declaration in OPF; `COVER-MISSING`, check `--fix cover` |
+| Cover shows in Apple Books but not in iReader | EPUB3 `cover-image` only, no legacy `<meta name="cover">`; `COVER-COMPAT`, check `--fix cover` |
 | A native popup with the note text | Footnotes already work; the issue is elsewhere |
 | A popup with “前往脚注 →” | The reader supports standard `noteref` + `aside` |
 | Mojibake (`æ–‡å­—`) | UTF-8 read as Latin-1, or vice versa |

@@ -23,6 +23,13 @@ That is the widest common denominator. This file records what to expect.
 
 ## 掌阅 iReader (including Neo 2)
 
+- iReader's library cover lookup is conservative: a book that declares its cover
+  only with EPUB3 `properties="cover-image"` (and has no `<meta name="cover"
+  content="…"/>`, cover page or guide cover reference) can show the cover in
+  Apple Books but not in iReader. Diagnosis reports `COVER-COMPAT`;
+  `repair_epub.py --fix cover` adds the legacy metadata and reuses or creates a
+  `cover.xhtml` page, keeping the EPUB3 `cover-image` property for Apple Books.
+
 - Native support for standard EPUB3 footnote popups was observed on iReader
   Neo 2: tapping a noteref shows the note and a “前往脚注 →” link.
 - No `class="zhangyue-footnote"` or `zy-footnote` private markup is needed.
