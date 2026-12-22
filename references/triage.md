@@ -29,6 +29,7 @@ Use the user's language. In Chinese:
 >    G. 注释图标被打开成图片，而不是链接
 >    H. 广告 / 重复页
 >    I. 存在 PDF 转换痕迹（异常空格如“周 围”、`----`/`ーー`、引号不配对等）
+>    J. 书库/阅读器不显示封面（例如 Apple Books 书库里没有封面）
 >
 > 若选 I，再问用户是否有原 PDF（或相关页面的截图）可用于核对；若没有（如
 > z-library 下载本），说明仍会执行规则清理，但 `!!`、`？！` 等重复/混用标点
@@ -52,6 +53,7 @@ usually means calibre; an OPF `generator` meta often names the producer.
 | “有一页广告”“公众号页” | `layout` | `PAGE-AD`; copyright/colophon contact pages are suppressed |
 | “乱码”“方框”“缺字” | `encoding` | Charset or entity problem |
 | “PDF 转换痕迹”“中文词中间多空格”“引号不配对” | `layout` | `TEXT-CJK-SPACE`, `TEXT-PDF-ARTIFACT`; `--fix pdf-artifacts` |
+| “Apple Books 没有封面”“书库不显示封面” | `layout` | `COVER-MISSING`; opt-in `--fix cover` |
 | “目录点不进去”“跳转错位” | `toc` | nav/NCX/spine/anchors |
 | “排版乱了”“图片不显示” | `layout` | CSS/resources/case paths |
 | “就是感觉不对” | `auto` | Fingerprint decides |
@@ -74,6 +76,7 @@ Screenshots answer “what does the reader do?”, not “what is in the file?�
 | A “注” icon is rendered as text but not clickable | Image marker already replaced; check the note target |
 | A black rectangle on hover/tap | CSS `content:attr(...)` + black background |
 | Chinese words with a gap inside (`周 围`, `他 的`) | PDF line-wrap space; `TEXT-CJK-SPACE` |
+| Book opens, but library shows a blank/generic cover | No cover declaration in OPF; `COVER-MISSING`, check `--fix cover` |
 | A native popup with the note text | Footnotes already work; the issue is elsewhere |
 | A popup with “前往脚注 →” | The reader supports standard `noteref` + `aside` |
 | Mojibake (`æ–‡å­—`) | UTF-8 read as Latin-1, or vice versa |

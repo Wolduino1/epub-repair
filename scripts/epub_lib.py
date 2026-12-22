@@ -14,6 +14,7 @@ import os
 import posixpath
 import re
 import shutil
+import struct
 import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -32,6 +33,17 @@ CONTENT_MEDIA_TYPES = {"application/xhtml+xml", "text/html", "application/xml"}
 CONTENT_EXTS = (".xhtml", ".html", ".htm")
 SKIP_DIRS = {"__MACOSX", ".git", ".svn", ".hg"}
 SKIP_FILES = {".DS_Store", "Thumbs.db"}
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif", ".svg")
+IMAGE_MEDIA_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".avif": "image/avif",
+    ".svg": "image/svg+xml",
+}
 
 # --- regexes -----------------------------------------------------------------
 
@@ -743,6 +755,89 @@ def decode_bytes(data: bytes) -> Tuple[str, str, bool]:
     return data.decode("utf-8", "replace"), "utf-8-replace", False
 
 
+
+def image_media_type(rel: str) -> str:
+    ext = posixpath.splitext((rel or "").lower())[1]
+    return IMAGE_MEDIA_TYPES.get(ext, "application/octet-stream")
+
+
+def is_image_path(rel: str, media_type: str = "") -> bool:
+    return str(media_type or "").lower().startswith("image/") or (rel or "").lower().endswith(IMAGE_EXTS)
+
+
+def image_dimensions(data: bytes) -> Tuple[int, int]:
+    """Return (width, height) for common image formats, or (0, 0)."""
+    try:
+        if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
+            width, height = struct.unpack(">II", data[16:24])
+            return int(width), int(height)
+        if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+            width, height = struct.unpack("<HH", data[6:10])
+            return int(width), int(height)
+        if data.startswith(b"\xff\xd8"):
+            pos, size = 2, len(data)
+            while pos + 9 < size:
+                if data[pos] != 0xFF:
+                    pos += 1
+                    continue
+                while pos < size and data[pos] == 0xFF:
+                    pos += 1
+                if pos >= size:
+                    break
+                marker = data[pos]
+                pos += 1
+                if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                    continue
+                if pos + 2 > size:
+                    break
+                seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+                if marker in (
+                    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                    0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+                ):
+                    if pos + 7 <= size:
+                        height, width = struct.unpack(">HH", data[pos + 3 : pos + 7])
+                        return int(width), int(height)
+                pos += seg_len
+            return 0, 0
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+            chunk = data[12:16]
+            if chunk == b"VP8X":
+                width = 1 + int.from_bytes(data[24:27], "little")
+                height = 1 + int.from_bytes(data[27:30], "little")
+                return width, height
+            if chunk == b"VP8 ":
+                width = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+                height = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+                return int(width), int(height)
+            if chunk == b"VP8L" and len(data) >= 25:
+                bits = int.from_bytes(data[21:25], "little")
+                width = (bits & 0x3FFF) + 1
+                height = ((bits >> 14) & 0x3FFF) + 1
+                return int(width), int(height)
+        head = data[:4096].decode("utf-8", "ignore")
+        m = re.search(r"<svg\b([^>]*)>", head, re.I | re.S)
+        if m:
+            attrs = parse_attrs(m.group(1))
+            def _num(value: str) -> float:
+                mm = re.match(r"\s*([0-9]+(?:\.[0-9]+)?)", value or "")
+                return float(mm.group(1)) if mm else 0.0
+            width = _num(attrs.get("width", ""))
+            height = _num(attrs.get("height", ""))
+            if width > 0 and height > 0:
+                return int(width), int(height)
+            viewbox = attrs.get("viewbox", "")
+            parts = re.split(r"[\s,]+", viewbox.strip()) if viewbox else []
+            if len(parts) == 4:
+                try:
+                    return int(float(parts[2])), int(float(parts[3]))
+                except ValueError:
+                    pass
+    except Exception:
+        pass
+    return 0, 0
+
+
 # --- data structures ---------------------------------------------------------
 
 
@@ -1196,6 +1291,13 @@ class EpubBook:
     def manifest_by_type(self, media_type: str) -> List[Dict[str, object]]:
         return [i for i in self.manifest if i.get("media_type") == media_type]
 
+    def manifest_item_for_path(self, rel: str) -> Optional[Dict[str, object]]:
+        for item in self.manifest:
+            resolved = self.resolve(self.opf_path, str(item.get("href") or ""))
+            if resolved and resolved[0] == rel:
+                return item
+        return None
+
     def nav_item(self) -> Optional[Dict[str, object]]:
         for item in self.manifest:
             props = str(item.get("properties") or "").split()
@@ -1223,6 +1325,203 @@ class EpubBook:
             "unpacked_bytes": total,
             "unpacked_human": human_size(total),
         }
+
+
+
+# --- cover discovery ---------------------------------------------------------
+
+
+_COVER_IMG_RE = re.compile(r"<(img|image)\b([^>]*?)/?>", re.S | re.I)
+
+
+def guide_references(book: EpubBook) -> List[Dict[str, str]]:
+    """Parse the OPF2 <guide> section without trusting its schema."""
+    m = re.search(
+        r"<guide\b[^>]*>(.*?)</guide\s*>", book.opf_text or "", re.S | re.I
+    )
+    if not m:
+        return []
+    refs: List[Dict[str, str]] = []
+    for rm in re.finditer(r"<reference\b([^>]*?)/?>", m.group(1), re.S | re.I):
+        attrs = parse_attrs(rm.group(1))
+        refs.append(
+            {
+                "type": (attrs.get("type") or "").strip().lower(),
+                "href": html_module.unescape(attrs.get("href") or "").strip(),
+                "title": html_module.unescape(attrs.get("title") or "").strip(),
+            }
+        )
+    return refs
+
+
+def declared_cover_item(book: EpubBook) -> Optional[Dict[str, object]]:
+    """Return the manifest item declared as the cover image, if valid."""
+    if book.opf_parse_error:
+        return None
+    metadata = book.metadata or {}
+    cover_id = str(metadata.get("cover_id") or "").strip()
+    if cover_id:
+        item = book.manifest_item(cover_id)
+        if item is not None:
+            resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+            if (
+                resolved is not None
+                and book.exists(resolved[0])
+                and is_image_path(resolved[0], str(item.get("media_type") or ""))
+            ):
+                return item
+    for item in book.manifest:
+        props = str(item.get("properties") or "").split()
+        if "cover-image" not in props:
+            continue
+        resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+        if (
+            resolved is not None
+            and book.exists(resolved[0])
+            and is_image_path(resolved[0], str(item.get("media_type") or ""))
+        ):
+            return item
+    return None
+
+
+def _doc_image_refs(
+    book: EpubBook, doc_rel: str, text: str
+) -> List[Tuple[str, int, str]]:
+    """Return [(resolved_image_rel, tag_offset, raw_src)] in document order."""
+    out: List[Tuple[str, int, str]] = []
+    for m in _COVER_IMG_RE.finditer(text or ""):
+        tag = m.group(1).lower()
+        attrs = parse_attrs(m.group(2))
+        raw = (
+            attr(attrs, "src")
+            if tag == "img"
+            else attr(attrs, "xlink:href", "href")
+        )
+        src = html_module.unescape(raw or "").strip()
+        if not src or src.startswith("data:") or is_external_href(src):
+            continue
+        resolved = book.resolve(doc_rel, src)
+        if resolved is None:
+            continue
+        image_rel = resolved[0]
+        if not book.exists(image_rel):
+            continue
+        item = book.manifest_item_for_path(image_rel)
+        media = str(item.get("media_type") or "") if item else ""
+        if not is_image_path(image_rel, media):
+            continue
+        out.append((image_rel, m.start(), src))
+    return out
+
+
+def _cover_candidate(
+    book: EpubBook, image_rel: str, source: str, width: int = 0, height: int = 0
+) -> Dict[str, object]:
+    if not width or not height:
+        try:
+            width, height = image_dimensions(book.read_bytes(image_rel))
+        except Exception:
+            width, height = 0, 0
+    item = book.manifest_item_for_path(image_rel)
+    return {
+        "rel": image_rel,
+        "item_id": str(item.get("id") or "") if item else "",
+        "source": source,
+        "width": int(width),
+        "height": int(height),
+    }
+
+
+def _spine_doc_texts(book: EpubBook) -> List[Tuple[str, str]]:
+    docs: List[Tuple[str, str]] = []
+    seen = set()
+    for idref in book.spine:
+        item = book.manifest_item(idref)
+        if item is None:
+            continue
+        resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+        if resolved is None:
+            continue
+        rel = resolved[0]
+        if rel in seen or not book.exists(rel):
+            continue
+        seen.add(rel)
+        if rel in book.docs:
+            docs.append((rel, book.docs[rel].text))
+        elif rel.lower().endswith(CONTENT_EXTS):
+            docs.append((rel, book.read_text(rel)))
+    return docs
+
+
+def find_cover_image(book: EpubBook) -> Optional[Dict[str, object]]:
+    """Find a plausible cover image when the OPF declares none.
+
+    Priority: guide <reference type="cover">, then the first large portrait
+    image near the top of the first spine documents, then a manifest image
+    whose filename contains "cover".
+    """
+    if book.opf_parse_error:
+        return None
+
+    for ref in guide_references(book):
+        if ref.get("type") != "cover" or not ref.get("href"):
+            continue
+        resolved = book.resolve(book.opf_path, ref["href"])
+        if resolved is None:
+            continue
+        rel = resolved[0]
+        if not book.exists(rel):
+            continue
+        item = book.manifest_item_for_path(rel)
+        media = str(item.get("media_type") or "") if item else ""
+        if is_image_path(rel, media):
+            return _cover_candidate(book, rel, "guide")
+        if rel in book.docs or rel.lower().endswith(CONTENT_EXTS):
+            text = book.docs[rel].text if rel in book.docs else book.read_text(rel)
+            refs = _doc_image_refs(book, rel, text)
+            if refs:
+                return _cover_candidate(book, refs[0][0], "guide")
+
+    for doc_index, (doc_rel, text) in enumerate(_spine_doc_texts(book)[:5]):
+        refs = _doc_image_refs(book, doc_rel, text)
+        if not refs:
+            continue
+        body_m = re.search(r"<body\b[^>]*>", text, re.I)
+        body_start = body_m.end() if body_m else 0
+        for image_rel, pos, _src in refs:
+            try:
+                width, height = image_dimensions(book.read_bytes(image_rel))
+            except Exception:
+                width, height = 0, 0
+            base = posixpath.basename(image_rel).lower()
+            named_cover = "cover" in base
+            before = (
+                normalize_space(strip_tags(text[body_start:pos]))
+                if pos >= body_start
+                else ""
+            )
+            near_top = len(before) <= 120
+            dims_ok = max(width, height) >= 300 and min(width, height) >= 180
+            if not (dims_ok or named_cover):
+                continue
+            if not (near_top or named_cover):
+                continue
+            if doc_index > 2 and not named_cover:
+                continue
+            return _cover_candidate(book, image_rel, "spine", width, height)
+
+    for item in book.manifest:
+        href = str(item.get("href") or "")
+        if "cover" not in posixpath.basename(href).lower():
+            continue
+        media = str(item.get("media_type") or "")
+        if not is_image_path(href, media):
+            continue
+        resolved = book.resolve(book.opf_path, href)
+        if resolved is None or not book.exists(resolved[0]):
+            continue
+        return _cover_candidate(book, resolved[0], "filename")
+    return None
 
 
 # --- document analysis -------------------------------------------------------
@@ -1421,7 +1720,7 @@ PROFILE_PREFIXES = {
     ),
     "encoding": ("ENC-", "XML-ENTITY", "XML-PARSE"),
     "toc": ("NAV-", "NCX-", "OPF-SPINE", "LINK-DANGLING", "ID-DUPLICATE"),
-    "layout": ("CSS-", "RESOURCE-", "LINK-", "OPF-METADATA", "PAGE-", "TEXT-"),
+    "layout": ("CSS-", "RESOURCE-", "LINK-", "OPF-METADATA", "PAGE-", "TEXT-", "COVER-"),
 }
 
 PROFILE_LABELS = {
@@ -1496,6 +1795,7 @@ class Analyzer:
     def _run(self) -> None:
         self._check_package()
         self._check_opf()
+        self._check_cover()
         self._check_docs()
         self._check_numbered_notes()
         self._check_note_icons()
@@ -1721,7 +2021,7 @@ class Analyzer:
                 "OPF-METADATA",
                 "warning",
                 "cover 元数据指向不存在的 manifest id：%s" % cover_id,
-                repair="epub3",
+                repair="cover",
                 evidence=cover_id,
             )
 
@@ -1834,6 +2134,43 @@ class Analyzer:
                 )
 
     # -- documents ---------------------------------------------------------
+
+    def _check_cover(self) -> None:
+        book = self.book
+        if book.opf_parse_error:
+            return
+        if declared_cover_item(book) is not None:
+            return
+        metadata = book.metadata or {}
+        metadata_cover = str(metadata.get("cover_id") or "").strip()
+        property_cover = any(
+            "cover-image" in str(item.get("properties") or "").split()
+            for item in book.manifest
+        )
+        if metadata_cover or property_cover:
+            # Broken declarations are reported by OPF checks.
+            return
+        candidate = find_cover_image(book)
+        if candidate is not None:
+            dims = ""
+            if candidate.get("width") and candidate.get("height"):
+                dims = "（%dx%d）" % (candidate["width"], candidate["height"])
+            self._issue(
+                "COVER-MISSING",
+                "warning",
+                "缺少封面声明（没有 <meta name=\"cover\"> 或 cover-image 属性），"
+                "Apple Books 等阅读器可能无法在书库显示封面。",
+                file=book.opf_path,
+                repair="cover",
+                evidence="候选封面：%s%s" % (candidate["rel"], dims),
+            )
+        else:
+            self._issue(
+                "COVER-MISSING",
+                "warning",
+                "缺少封面声明，且没有找到可自动识别的封面图片；需要手动指定封面。",
+                file=book.opf_path,
+            )
 
     def _check_docs(self) -> None:
         book = self.book
@@ -2641,7 +2978,7 @@ class Analyzer:
             return "toc"
         if any(code.startswith("NOTE-") for code in self.issues):
             return "footnote"
-        if any(code.startswith(("RESOURCE-", "LINK-CASE", "CSS-", "TEXT-")) for code in self.issues):
+        if any(code.startswith(("RESOURCE-", "LINK-CASE", "CSS-", "TEXT-", "COVER-")) for code in self.issues):
             return "layout"
         if any(code.startswith("PAGE-") for code in self.issues):
             return "layout"
@@ -2711,6 +3048,7 @@ class Report:
             "ad_pages": counts.get("ad_pages", 0),
             "cjk_spaces": counts.get("cjk_spaces", 0),
             "pdf_artifacts": counts.get("pdf_artifacts", 0),
+            "cover_declared": bool(declared_cover_item(self.book)),
             "errors": self.errors,
             "warnings": self.warnings,
             "infos": self.infos,

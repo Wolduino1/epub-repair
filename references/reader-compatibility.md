@@ -13,6 +13,13 @@ That is the widest common denominator. This file records what to expect.
 - A visible “本节注释” section at the end of the document is normal and useful.
 - Test on the same device the user reads on; macOS and iOS can differ in minor
   ways.
+- Apple Books also reads cover metadata for the library thumbnail. An EPUB that
+  displays textbook content but has no library cover usually lacks
+  `<meta name="cover" content="…"/>` / `cover-image` and a cover page in the
+  spine. Run `repair_epub.py --fix cover` (opt-in), then remove the old import
+  and add the repaired file again — Apple Books can cache the old cover.
+- If the OPF cover points to a missing file or a non-image item, diagnose
+  reports it and `--fix cover` can look for a replacement image.
 
 ## 掌阅 iReader (including Neo 2)
 
@@ -75,6 +82,8 @@ For each reader the user actually uses:
    note list at the end of the section.
 5. Tap the note number or back-link and confirm it returns to the text.
 6. Check the table of contents if the repair generated a nav.
+7. Return to the library and confirm the cover thumbnail is shown; if it is
+   still stale, delete the book from the reader and re-import the repaired file.
 
 If a reader fails while another passes, record the exact reader/version and the
 observed behaviour. That is diagnostic evidence, not a reason to re-run the same

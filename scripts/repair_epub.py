@@ -46,6 +46,7 @@ ALL_FIXES = [
     "encoding",
     "resources",
     "metadata",
+    "cover",
     "packaging",
     "cjk-spaces",
     "pdf-artifacts",
@@ -429,6 +430,193 @@ def fix_resources(book: L.EpubBook, log) -> int:
 
 
 # --- footnotes ---------------------------------------------------------------
+
+
+def _unique_manifest_id(book: L.EpubBook, base: str) -> str:
+    existing = {str(item.get("id") or "") for item in book.manifest}
+    candidate = base
+    index = 1
+    while candidate in existing:
+        index += 1
+        candidate = "%s%d" % (base, index)
+    return candidate
+
+
+def _unique_package_path(book: L.EpubBook, filename: str) -> str:
+    opf_dir = book.opf_dir
+    used = set(book.file_set)
+    for item in book.manifest:
+        resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+        if resolved:
+            used.add(resolved[0])
+    lower_used = {path.lower() for path in used}
+    stem, ext = posixpath.splitext(filename)
+    index = 1
+    while True:
+        name = filename if index == 1 else "%s-%d%s" % (stem, index, ext)
+        candidate = posixpath.join(opf_dir, name) if opf_dir else name
+        if candidate not in used and candidate.lower() not in lower_used:
+            return candidate
+        index += 1
+
+
+def _cover_page_xhtml(language: str, title: str, image_href: str) -> str:
+    return """<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml" lang="%s" xml:lang="%s">
+<head>
+  <title>%s</title>
+  <style type="text/css">
+    html, body { height: 100%%; margin: 0; padding: 0; text-align: center; }
+    div { height: 100%%; text-align: center; }
+    img { max-height: 100%%; max-width: 100%%; }
+  </style>
+</head>
+<body>
+  <div><img src="%s" alt="%s" /></div>
+</body>
+</html>
+""" % (
+        L.escape_attr(language),
+        L.escape_attr(language),
+        L.escape_text(title),
+        L.escape_attr(image_href),
+        L.escape_attr(title),
+    )
+
+
+def fix_cover(book: L.EpubBook, log) -> int:
+    """Declare a cover image, add a cover page, and set meta/guide metadata."""
+    if book.opf_parse_error:
+        log_add(log, "[cover] 跳过：OPF 不是良构 XML")
+        return 0
+    if L.declared_cover_item(book) is not None:
+        return 0
+
+    candidate = L.find_cover_image(book)
+    if candidate is None:
+        log_add(log, "[cover] 未找到可自动识别的封面图片，跳过")
+        return 0
+
+    image_rel = str(candidate["rel"])
+    image_id = str(candidate.get("item_id") or "")
+    opf = book.opf_text
+
+    if not image_id:
+        image_id = _unique_manifest_id(book, "cover-image")
+        image_href = rel_href_from_dir(book.opf_dir, image_rel)
+        opf = re.sub(
+            r"</manifest\s*>",
+            '    <item id="%s" href="%s" media-type="%s"/>\n  </manifest>'
+            % (
+                L.escape_attr(image_id),
+                L.escape_attr(image_href),
+                L.escape_attr(L.image_media_type(image_rel)),
+            ),
+            opf,
+            count=1,
+            flags=re.I,
+        )
+
+    # Cover image metadata (works for both EPUB2 and EPUB3 readers).
+    meta_re = re.compile(
+        r"<meta\b[^>]*\bname\s*=\s*[\"']cover[\"'][^>]*/?>", re.I
+    )
+    cover_meta = '<meta name="cover" content="%s"/>' % L.escape_attr(image_id)
+    if meta_re.search(opf):
+        opf = meta_re.sub(cover_meta, opf, count=1)
+    else:
+        opf = re.sub(
+            r"</metadata\s*>",
+            "    %s\n  </metadata>" % cover_meta,
+            opf,
+            count=1,
+            flags=re.I,
+        )
+
+    if (book.version or "").startswith("3"):
+        opf, _ = ensure_item_property(opf, image_id, "cover-image")
+
+    cover_rel = _unique_package_path(book, "cover.xhtml")
+    cover_href = rel_href_from_dir(book.opf_dir, cover_rel)
+    page_id = _unique_manifest_id(book, "cover-page")
+    opf = re.sub(
+        r"</manifest\s*>",
+        '    <item id="%s" href="%s" media-type="application/xhtml+xml"/>\n  </manifest>'
+        % (L.escape_attr(page_id), L.escape_attr(cover_href)),
+        opf,
+        count=1,
+        flags=re.I,
+    )
+
+    spine_match = re.search(r"<spine\b([^>]*?)(/?)>", opf, re.I | re.S)
+    if spine_match:
+        if spine_match.group(2) == "/":
+            replacement = '<spine%s><itemref idref="%s"/></spine>' % (
+                spine_match.group(1),
+                L.escape_attr(page_id),
+            )
+            opf = opf[: spine_match.start()] + replacement + opf[spine_match.end() :]
+        else:
+            insert = '\n    <itemref idref="%s"/>' % L.escape_attr(page_id)
+            pos = spine_match.end()
+            opf = opf[:pos] + insert + opf[pos:]
+
+    language = (
+        first_language(book)
+        or L.canonical_lang(detect_book_script(book))
+        or "en"
+    )
+    if language.lower().startswith("zh"):
+        cover_title = "封面"
+    elif language.lower().startswith("ja"):
+        cover_title = "表紙"
+    else:
+        cover_title = "Cover"
+
+    guide_ref = '<reference type="cover" href="%s" title="%s"/>' % (
+        L.escape_attr(cover_href),
+        L.escape_attr(cover_title),
+    )
+    guide_ref_re = re.compile(
+        r"<reference\b[^>]*\btype\s*=\s*[\"']cover[\"'][^>]*/?>", re.I
+    )
+    if guide_ref_re.search(opf):
+        opf = guide_ref_re.sub(guide_ref, opf, count=1)
+    elif re.search(r"</guide\s*>", opf, re.I):
+        opf = re.sub(
+            r"</guide\s*>",
+            "    %s\n  </guide>" % guide_ref,
+            opf,
+            count=1,
+            flags=re.I,
+        )
+    else:
+        guide_block = "  <guide>\n    %s\n  </guide>\n" % guide_ref
+        opf = re.sub(
+            r"</package\s*>",
+            guide_block + "</package>",
+            opf,
+            count=1,
+            flags=re.I,
+        )
+
+    image_href_from_cover = rel_href_from_dir(
+        posixpath.dirname(cover_rel), image_rel
+    )
+    book.write_text(
+        cover_rel,
+        _cover_page_xhtml(language, cover_title, image_href_from_cover),
+    )
+    book.write_text(book.opf_path, opf)
+    book._parse_opf()
+    book.reload_docs()
+    log_add(
+        log,
+        "[cover] 添加封面：图片 %s（id=%s，来源 %s）→ 封面页 %s；写入 cover 元数据与 guide 引用"
+        % (image_rel, image_id, candidate.get("source", ""), cover_rel),
+    )
+    return 1
 
 
 def _anchor_html(fn_id: str, ref_id: str, number: int) -> str:
@@ -1947,6 +2135,8 @@ def main(argv=None) -> int:
             upgrade_opf(book, log)
         if "nav" in fixes or "epub3" in fixes:
             ensure_nav(book, log)
+        if "cover" in fixes:
+            fix_cover(book, log)
         if "css" in fixes:
             fix_css(book, log, docs_with_notes)
         if "titles" in fixes:

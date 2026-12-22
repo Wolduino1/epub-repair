@@ -20,7 +20,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from epub_lib import Analyzer, EpubBook, EpubError, Finding  # noqa: E402
+from epub_lib import Analyzer, EpubBook, EpubError, Finding, declared_cover_item  # noqa: E402
 from epubcheck_runner import format_summary, run_epubcheck  # noqa: E402
 
 
@@ -68,6 +68,7 @@ def main(argv=None) -> int:
             "ad_pages": analyzer.counts.get("ad_pages", 0),
             "cjk_spaces": analyzer.counts.get("cjk_spaces", 0),
             "pdf_artifacts": analyzer.counts.get("pdf_artifacts", 0),
+            "cover_declared": declared_cover_item(book) is not None,
         }
         if args.require_epub3 and not (book.version or "").startswith("3"):
             findings.append(
@@ -108,6 +109,8 @@ def main(argv=None) -> int:
             print("- 中文词间多余空格：%s 处" % stats.get("cjk_spaces"))
         if stats.get("pdf_artifacts"):
             print("- 其他 PDF 转换痕迹：%s 处" % stats.get("pdf_artifacts"))
+        if not stats.get("cover_declared"):
+            print("- 封面：缺少封面元数据")
 
     if findings:
         print("")

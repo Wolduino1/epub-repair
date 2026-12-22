@@ -1,7 +1,7 @@
 ---
 name: epub-repair
-description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, PDF-conversion artefacts (extra spaces inside Chinese words, ----/ーー dashes, ASCII punctuation, mismatched quotes), dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, PDF 转换, 中文空格, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
-version: 1.4.1
+description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, PDF-conversion artefacts (extra spaces inside Chinese words, ----/ーー dashes, ASCII punctuation, mismatched quotes), dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, missing cover metadata (Apple Books shows no cover), and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, PDF 转换, 中文空格, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
+version: 1.5.0
 compatibility: Core repair is Python 3.9+ standard library only. The optional Simplified/Traditional converter needs OpenCC (`opencc-python-reimplemented`); EPUBCheck is optional and installs only with user consent.
 ---
 
@@ -51,6 +51,7 @@ Never re-ask information already present in the prompt.
 - G. 注释图标被打开成图片，而不是链接
 - H. 广告 / 重复页
 - I. 存在 PDF 转换痕迹（异常空格如“周 围”、`----`/`ーー`、引号不配对等）
+- J. 书库/阅读器不显示封面（例如 Apple Books 书库里没有封面）
 
 If the user chooses I, also ask for the original PDF (or a screenshot of the
 affected page) so ambiguous cases can be checked. It is fine if the PDF is not
@@ -82,6 +83,7 @@ python3 <skill-dir>/scripts/diagnose_epub.py book.epub --profile auto
 | TOC or jumps wrong | `toc` | nav, NCX, spine, anchors |
 | Layout / images / fonts | `layout` | CSS, resources, case-mismatched paths, CJK spacing |
 | PDF conversion artefacts (spaces, dashes, punctuation, quotes) | `layout` | `TEXT-CJK-SPACE`, `TEXT-PDF-ARTIFACT`, `TEXT-PUNCT-AMBIG` |
+| No cover in the library (e.g. Apple Books) | `layout` | `COVER-MISSING` + candidate cover image |
 | Unclear | `auto` | fingerprint, then the best profile |
 
 `auto` is the default. `--deep` shows everything; `--verbose` expands file
@@ -140,6 +142,7 @@ This writes `book（修复版）.epub` next to the input and runs the `safe` set
 | `encoding` | convert gb18030/big5/shift_jis/cp1252 documents to UTF-8 | ✅ (strict decode only) |
 | `resources` | repair case-mismatched paths (`Cover.JPG` → `cover.jpg`) | ✅ |
 | `metadata` | fill missing title/language/identifier, add `dcterms:modified` | only with `--fix all` or explicit request |
+| `cover` | declare an existing image as cover, add `cover.xhtml` first in spine, write `meta name="cover"` + guide reference (and EPUB3 `cover-image`) | opt-in: `--fix cover` (or `--fix safe,cover`) |
 | `packaging` | rewrite the ZIP with `mimetype` first and stored | always |
 
 Useful flags:
@@ -150,6 +153,8 @@ Useful flags:
 --fix cjk-spaces          # only clean PDF-wrap spaces in Chinese text
 --fix pdf-artifacts       # full PDF-artifact cleanup (includes cjk-spaces)
 --fix safe,pdf-artifacts  # safe set plus full PDF-artifact cleanup
+--fix cover               # add missing cover metadata + cover page
+--fix safe,cover          # safe set plus cover repair
 --fix all                 # include metadata fills
 --notes-title "本节注释"   # override the notes heading
 --remove-pages "ad.html"  # explicitly drop an ad/extra page from manifest+spine
@@ -202,6 +207,18 @@ middle dots, plus digit–Han gaps, are cleaned; NCX labels are cleaned too.
 
 The repair is idempotent: running it on an already-fixed book reports “无需修复”
 and does not create a new file.
+
+Cover repair (`cover`, opt-in) handles books whose text contains a cover image
+but whose OPF never declares it (common in books merged with epubmerge). It
+looks for an explicit guide cover, then the first large portrait image near the
+top of the first spine documents, then a manifest image whose filename contains
+`cover`; it never invents artwork. When a candidate is found it adds a
+`cover.xhtml` page as the first spine item, writes `<meta name="cover"
+content="…"/>`, adds a `<guide><reference type="cover" …/></guide>` entry, and
+for EPUB3 adds `properties="cover-image"`. The original first-page image is
+left untouched, so the cover may appear once as the dedicated cover page and
+again where the original file placed it. Re-import the book after repair if
+Apple Books cached the old (coverless) copy.
 
 ## Step 3 — Validate
 
@@ -342,6 +359,8 @@ Tell the user exactly what to test:
 
 - **Apple Books**: tap a superscript note number; a popover should show the note
   text. The “本节注释” block should also be visible at the end of the section.
+  For cover problems, check the library thumbnail; if it is still blank after
+  `--fix cover`, remove the old import and re-add the repaired file.
 - **掌阅 iReader**: tap the superscript; a native footnote popover should appear,
   usually with a “前往脚注 →” link. If only a jump happens, the note list is
   still readable — that is an acceptable fallback.
@@ -370,6 +389,7 @@ re-run the same repair blindly.
 | `NOTE-ORPHAN` | a footnote is never referenced | report only |
 | `NOTE-NOTEREF-TARGET` | noteref points at an element that is not a footnote | report only |
 | `CSS-TOOLTIP` | `content:attr(...)` tooltip / `.pcalibre1:hover` black box | `css` |
+| `COVER-MISSING` | no cover metadata, but a plausible cover image exists (or none found) | `cover` when a candidate exists |
 | `OPF-VERSION` | EPUB2, or an unknown version | `epub3` |
 | `OPF-METADATA` | missing title/language/identifier/`dcterms:modified` | `epub3` / `metadata` |
 | `OPF-MANIFEST` | missing files, duplicate ids/hrefs | report only (case: `resources`) |
@@ -473,6 +493,12 @@ Apple Books / 掌阅各测一处；失败时把截图发回。
   reported as `TEXT-PUNCT-AMBIG` and left unchanged because it may be
   intentional; verify against the original PDF. `一一` is only converted to
   `——` outside common legitimate patterns (`唯一一个`, `一一展示`, …).
+- `cover` is opt-in and heuristic. It only declares an image already in the
+  book (guide cover → first large portrait image at the top of an early spine
+  document → filename containing `cover`); it does not create or edit artwork.
+  If no candidate is found, `COVER-MISSING` stays report-only. The generated
+  `cover.xhtml` is prepended to the spine without deleting an existing inline
+  cover image.
 
 ## Files
 
@@ -488,6 +514,7 @@ references/triage.md         intake wording and symptom → profile mapping
 references/footnote-repair.md
 references/numbered-endnotes.md
 references/pdf-artifacts.md
+references/cover-repair.md
 references/script-conversion.md
 references/epub3-upgrade.md
 references/reader-compatibility.md
