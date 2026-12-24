@@ -88,26 +88,7 @@ count; a new error makes it exit non-zero.
 
 ## Test-book results
 
-Fixture with Simplified metadata and body:
-
-```html
-<html lang="zh-Hans">
-<p id="汉字段落">这是简体中文。汉字转换测试。</p>
-<p><a href="#汉字段落">跳转</a></p>
-```
-
-After `--to s2t`:
-
-- `dc:title`: 汉字转换测试 → 漢字轉換測試
-- `dc:creator`: 张三 → 張三
-- body: 這是簡體中文。漢字轉換測試。
-- `id="汉字段落"` and `href="#汉字段落"` unchanged
-- `lang="zh-Hant"`, `dc:language>zh-Hant`
-- CSS `content: "注"` unchanged
-- validator: 0 error
-
-Running `--to t2s` on the result restores the Simplified text and keeps the ids
-and links intact.
+See `examples/cases.md`.
 
 ## Limitations
 

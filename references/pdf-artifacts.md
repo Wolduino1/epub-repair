@@ -118,19 +118,7 @@ unless `--force` is given; the repair is idempotent.
 
 ## Test results
 
-《黑暗精灵系列7《变迁三部曲》》 (PDF-derived, 12 XHTML docs):
-
-- diagnose: `TEXT-CJK-SPACE` ×9059, `TEXT-PDF-ARTIFACT` ×4814
-  (dash 551 / ellipsis 214 / punct 2480 / middot 449 / quotes 1120),
-  `TEXT-PUNCT-AMBIG` ×7;
-- `--fix pdf-artifacts`: cleans 12 documents and 7 root NCX entries; after the
-  run both counts are 0, `TEXT-PUNCT-AMBIG` remains info-level and unchanged;
-- examples: `站在三辆四轮马车周围`, `他的两把弯刀挂在他的腰上`, `微风中飘扬`,
-  `卡辛·库·卡拉斯`, `“Triple c”组织`, `植物——这些常见的 Underdark 夜光真菌——
-  在托格`, `“嘟-dad！”`;
-- `好冷啊!!` preserved; PDF page 871 confirms the source has `!!`;
-- validation: 0 errors; structural warnings are the pre-existing EPUB2 version
-  and missing `lang` (not changed because only PDF cleanup was requested).
+See `examples/cases.md`.
 
 ## Limitations
 

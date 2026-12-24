@@ -182,13 +182,7 @@ which also clears the dangling `../images/...` links inside the ad pages.
 
 ## Test-book results
 
-Input: `黄河从大禹治水到人类世`.
-
-- Numbered links: 273, all mapped to 273 note paragraphs; 0 unmatched.
-- Note text: 273 asides, exact text preserved (0 missing, 0 extra).
-- “注” icons: 321, all linked to 321 inline `<ol>` notes.
-- Ads: 2 pages removed; manifest/spine no longer contain them.
-- Output: `noteref 594 / footnote 594`, validator 0 error / 0 warning.
+See `examples/cases.md`.
 
 ## Guards
 

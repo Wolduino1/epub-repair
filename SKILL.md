@@ -1,7 +1,7 @@
 ---
 name: epub-repair
-description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, PDF-conversion artefacts (extra spaces inside Chinese words, ----/ーー dashes, ASCII punctuation, mismatched quotes), dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, missing cover metadata or EPUB3-only cover metadata that older readers ignore (Apple Books/iReader show no cover), and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, PDF 转换, 中文空格, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
-version: 1.6.0
+description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, PDF-conversion artefacts (extra spaces inside Chinese words, ----/ーー dashes, ASCII punctuation, mismatched quotes), dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, missing cover metadata or EPUB3-only cover metadata that older readers ignore (Apple Books/iReader show no cover), and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, PDF 转换, 中文空格, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
+version: 1.6.1
 compatibility: Core repair is Python 3.9+ standard library only. The optional Simplified/Traditional converter needs OpenCC (`opencc-python-reimplemented`); EPUBCheck is optional and installs only with user consent.
 ---
 
@@ -108,14 +108,8 @@ Use this order:
 
 ## Step 2 — Explain the cause before changing anything
 
-Translate the report into the user's symptoms. Example for the classic WeRead
-export:
-
-> 这本书的 591 条注释只写在私有属性 `data-wr-footernote` 里，元素本身是空的，
-> 也不是链接。微信读书认识它，Apple Books 和掌阅不认识，所以点了没反应。
-> CSS 里还有一条 `content:attr(...)` 的悬停规则，就是你看到的黑框。
-
-Separate the findings into three buckets:
+Translate the report into the user's symptoms — one concrete cause, 1–2 pieces
+of evidence, no code dump first. Separate findings into three buckets:
 
 - **可自动修**：the finding has a `repair` key.
 - **仅报告**：dangling links, duplicate IDs, missing images — repairing these
@@ -133,20 +127,20 @@ This writes `book（修复版）.epub` next to the input and runs the `safe` set
 | Fix group | What it does | Default |
 |---|---|---|
 | `footnotes` | private note attributes → EPUB3 `noteref` + `aside` | ✅ |
-| `endnotes` | numbered `[n]` links that point at a chapter top → per-note asides, including cross-file note sections | ✅ (only when numbers map unambiguously) |
-| `note-icons` | standalone `<sup><img>` “注” icons → links to the matching inline note | ✅ (only when icon/list counts match) |
+| `endnotes` | numbered `[n]` links pointing at a chapter top → per-note asides (cross-file note sections supported) | ✅ when numbers map unambiguously |
+| `note-icons` | standalone `<sup><img>` “注” icons → links to the matching inline note | ✅ when icon/list counts match |
 | `epub3` | minimal OPF 2.0 → 3.0, `dcterms:modified`, `cover-image`, legacy `opf:` attrs | ✅ |
 | `nav` | generate a nav document from NCX or spine when missing/broken | ✅ |
-| `css` | remove dead tooltip/black-box rules, add note typography | ✅ |
-| `titles` | fix `<title>` that is empty or only “1”/“2”, using NCX parent labels | ✅ |
-| `language` | fix `lang="en"` on clearly Chinese/Japanese/Korean text | ✅ (high confidence only) |
+| `css` | remove dead tooltip/black-box rules; add note typography | ✅ |
+| `titles` | fix `<title>` empty or numeric (“1”/“2”), using NCX parent labels | ✅ |
+| `language` | fix `lang="en"` on clearly CJK text | ✅ (high confidence only) |
 | `entities` | replace undeclared HTML entities such as `&nbsp;` | ✅ |
-| `cjk-spaces` | remove PDF-wrap spaces inside Chinese words (`周 围` → `周围`) | opt-in: `--fix cjk-spaces` (or `--fix safe,cjk-spaces`) |
-| `pdf-artifacts` | full PDF cleanup: spaces, `----`/`ーー` dashes, ASCII punctuation in Chinese context, ellipses, middle dots, straight/reversed quotes | opt-in: `--fix pdf-artifacts` (or `--fix safe,pdf-artifacts`) |
+| `cjk-spaces` | remove PDF-wrap spaces inside Chinese words (`周 围` → `周围`) | opt-in `--fix cjk-spaces` |
+| `pdf-artifacts` | full PDF cleanup: spaces, dashes, Chinese-context ASCII punctuation, ellipses, middle dots, quotes | opt-in `--fix pdf-artifacts` |
 | `encoding` | convert gb18030/big5/shift_jis/cp1252 documents to UTF-8 | ✅ (strict decode only) |
 | `resources` | repair case-mismatched paths (`Cover.JPG` → `cover.jpg`) | ✅ |
-| `metadata` | fill missing title/language/identifier, add `dcterms:modified` | only with `--fix all` or explicit request |
-| `cover` | declare an existing image as cover, add `cover.xhtml` first in spine, write `meta name="cover"` + guide reference (and EPUB3 `cover-image`) | opt-in: `--fix cover` (or `--fix safe,cover`) |
+| `metadata` | fill missing title/language/identifier, add `dcterms:modified` | only `--fix all` or explicit request |
+| `cover` | declare an existing image as cover; add cover page + meta/guide (and EPUB3 `cover-image`) | opt-in `--fix cover` |
 | `packaging` | rewrite the ZIP with `mimetype` first and stored | always |
 
 Useful flags:
@@ -154,75 +148,52 @@ Useful flags:
 ```bash
 --dry-run                 # show the change log, write nothing
 --fix footnotes,epub3     # run only selected groups
---fix cjk-spaces          # only clean PDF-wrap spaces in Chinese text
---fix pdf-artifacts       # full PDF-artifact cleanup (includes cjk-spaces)
 --fix safe,pdf-artifacts  # safe set plus full PDF-artifact cleanup
---fix cover               # add missing cover metadata + cover page
 --fix safe,cover          # safe set plus cover repair
 --fix all                 # include metadata fills
 --notes-title "本节注释"   # override the notes heading
---remove-pages "ad.html"  # explicitly drop an ad/extra page from manifest+spine
+--remove-pages "ad.html"  # explicitly drop named page(s) from manifest+spine
 --remove-ads              # preview high-confidence ad/duplicate removal
 --remove-ads --yes        # execute that removal
---yes                     # required with --remove-ads to actually delete
 -o path/to/fixed.epub     # choose the output path
 --force                   # allow overwriting the output (ask first)
 ```
 
-`--remove-pages` takes comma-separated hrefs, for example
-`--remove-pages "33 - 副本.html,33.html"`. Only use it for pages the user has
-agreed to remove; it deletes the manifest/spine entry and the file.
+`--remove-pages` takes comma-separated hrefs (for example
+`"33 - 副本.html,33.html"`) and deletes the manifest/spine entry and file; only
+use it for pages the user has agreed to remove.
 
-`--remove-ads` is the token-saving path for the common case. It reads the
-diagnostic's high-confidence removal plan, prints the exact pages and reasons,
-and **does nothing until `--yes` is added**. A page is eligible only when it has
-at least two strong ad signals (or one very strong one) such as
-`免费得到 / 回复链接 / 书单 / 电子书下载 / 网盘 / QQ / 加微信 / 代找书`, scores
-≥ 0.80, and passes the copyright-page checks. “公众号 / 关注 / 官网 / 微博 /
-天猫” are weak signals and never trigger a removal on their own.
+`--remove-ads` prints the high-confidence plan and **does nothing until `--yes`
+is added**. A page qualifies only with ≥2 strong ad signals (or one very
+strong, e.g. `免费得到/网盘/z-library/加微信`; others `书单`, `电子书下载`,
+`QQ`, `代找书`), score ≥ 0.80, and no copyright/imprint veto (`ISBN`, `CIP`,
+`版权所有`, `出版发行`…; official website + Weibo/Tmall + official 公众号/服务号
+is suppressed). Weak terms (`公众号/关注/官网/微博/天猫`) never trigger alone.
+Ordinary duplicate chapters stay report-only. The report's `## 建议删除` gives
+the exact command; details in `references/numbered-endnotes.md`.
 
-Pages with copyright/imprint evidence (`ISBN`, `CIP`, `版权所有`, `出版发行`,
-`版次`, `印次`, `定价`…) or a publisher-contact pattern (official website plus
-Weibo/Tmall and official 公众号/服务号, without strong ad terms) are suppressed.
-Duplicate pages are auto-proposed only when at least one side is an ad; ordinary
-duplicate chapters remain report-only.
+PDF cleanup has two opt-in levels: `cjk-spaces` only spaces; `pdf-artifacts`
+the full set (spaces, dash runs incl. `----`/`ーー`/dash-context `一一`,
+ellipses, Han-context ASCII punctuation, mixed middle dots, straight/reversed
+quotes). Opt-in because some usage is intentional: spaced headings, `一一对应`,
+repeated/mixed `!!`/`？！`/`！?`. Thresholds: `TEXT-CJK-SPACE` ≥ 50 Han–Han
+gaps; `TEXT-PDF-ARTIFACT` ≥ 20 non-space hits. Repeated/mixed marks stay
+`TEXT-PUNCT-AMBIG` (report only — verify against PDF). Latin–Latin and
+Latin–Han spaces stay; NCX labels are cleaned. Rules:
+`references/pdf-artifacts.md`.
 
-The `diagnose` report already includes a `## 建议删除` section with the exact
-one-line command, so the agent usually copies that instead of rereading pages.
-
-PDF conversion cleanup has two opt-in levels:
-
-- `cjk-spaces` only cleans spaces (the 1.4.0 rule set).
-- `pdf-artifacts` runs the full set: spaces, dash runs (`----`, `---`, `--`,
-  `ーー`, `ー 一`, spaced `— —`, and `一一` in dash context), ellipses (`...`,
-  `......`, `…...`, lone `…` → `……`), ASCII punctuation adjacent to Han text or
-  quotes (`, ? ! : ; .` → `，？！：；。`), mixed middle dots (`•`, `・` → `·`),
-  straight double/single quotes and clearly reversed curly quotes.
-
-Both groups are opt-in because a few cases can be intentional: headings with
-spaces (`中文版序 五段旅程`, `结 论`), `一一对应` / `一一展示`, and repeated or
-mixed exclamation/question marks (`!!`, `？！`, `！?`). Diagnostics use
-thresholds (`TEXT-CJK-SPACE` ≥ 50 Han–Han gaps; `TEXT-PDF-ARTIFACT` ≥ 20
-non-space hits). Repeated or mixed sentence marks are reported as
-`TEXT-PUNCT-AMBIG` and never rewritten — check the original PDF before changing
-them. Spaces between Latin words and between Latin and Han text are left
-untouched. Spaces inside Chinese words and around Chinese punctuation/quotes/
-middle dots, plus digit–Han gaps, are cleaned; NCX labels are cleaned too.
+Cover (`cover`, opt-in) handles undeclared cover images (common with epubmerge)
+and EPUB3 covers declared only by `properties="cover-image"` (Apple Books shows
+them; 掌阅 iReader ignores them). Candidate order: guide cover → first large
+portrait image near the top of early spine docs → manifest image named
+`*cover*`. It writes `<meta name="cover">`, adds `cover.xhtml` first in spine +
+guide ref when no cover page exists (or reuses an existing page for EPUB3-only
+declarations), and adds EPUB3 `cover-image`. It never invents artwork and keeps
+any original inline image (may duplicate the cover). Re-import if Apple Books
+cached the old copy. Details: `references/cover-repair.md`.
 
 The repair is idempotent: running it on an already-fixed book reports “无需修复”
 and does not create a new file.
-
-Cover repair (`cover`, opt-in) handles books whose text contains a cover image
-but whose OPF never declares it (common in books merged with epubmerge). It
-looks for an explicit guide cover, then the first large portrait image near the
-top of the first spine documents, then a manifest image whose filename contains
-`cover`; it never invents artwork. When a candidate is found it adds a
-`cover.xhtml` page as the first spine item, writes `<meta name="cover"
-content="…"/>`, adds a `<guide><reference type="cover" …/></guide>` entry, and
-for EPUB3 adds `properties="cover-image"`. The original first-page image is
-left untouched, so the cover may appear once as the dedicated cover page and
-again where the original file placed it. Re-import the book after repair if
-Apple Books cached the old (coverless) copy.
 
 ## Step 3 — Validate
 
@@ -256,53 +227,23 @@ Detection looks at `PATH`, `EPUBCHECK_JAR`, user-local portable installs, and a
 few conventional locations. It never uploads. If the tool is missing, the report
 says “未运行”; that is a limitation, not a pass.
 
-### EPUBCheck setup (macOS / Windows / Linux)
-
 If validation reports “EPUBCheck 未运行”, do not hand the user a generic download
-link. Run the environment detector first so the advice matches their OS:
+link and never assume Homebrew. Run the detector first so advice matches their OS:
 
 ```bash
 python3 <skill-dir>/scripts/setup_epubcheck.py --check
 python3 <skill-dir>/scripts/setup_epubcheck.py --check --probe
 ```
 
-It identifies the OS, Linux distribution family, Java, an existing EPUBCheck,
-and available package managers, then prints commands that fit the machine. It
-does not execute them.
-
-If the user wants the skill to install it:
-
-```bash
-python3 <skill-dir>/scripts/setup_epubcheck.py --install --dry-run  # preview
-python3 <skill-dir>/scripts/setup_epubcheck.py --install            # confirm, then run
-```
-
-What it does:
-
-- **macOS**: uses Homebrew when present (`brew install epubcheck`); otherwise
-  falls back to the portable official release plus a JRE.
-- **Windows**: uses Chocolatey or Scoop when present; otherwise installs a JDK
-  via winget and unpacks the official EPUBCheck zip into
-  `%LOCALAPPDATA%\epubcheck`.
-- **Linux**: uses apt/dnf/pacman/zypper/apk when the package exists; otherwise
-  installs a headless JRE and unpacks the official zip into
-  `~/.local/share/epubcheck`.
-- Every path prints the exact command and asks for confirmation; `--yes` skips
-  the prompt for scripted use. `--dry-run` never downloads or executes.
-- `--portable` skips the system package manager and uses the user-local
-  official release.
-- If the package manager has no `epubcheck` package, it downloads the official
-  release from the w3c/epubcheck GitHub releases and records the jar path.
-
-When you are running non-interactively (for example through an agent's Bash
-tool), do **not** run interactive `--install` and hope it prompts. Run
-`--install --dry-run` first, show the exact command to the user, and only after
-explicit agreement run `--install --yes`. The user must still be told that Java
-or a system package may be installed.
-
-After a portable install, `epubcheck_runner.py` finds the jar automatically in
-the user data directory. You can also set `EPUBCHECK_JAR`. See
-`references/epubcheck-setup.md` for the full OS matrix.
+It reports OS/Java/existing EPUBCheck/package managers and prints matching
+commands without executing them. If the user wants the skill to install it, run `--install --dry-run`
+first, show the exact command, and only after explicit agreement run
+`--install --yes`. When running non-interactively (for example through an
+agent's Bash tool), do **not** run interactive `--install` and hope it prompts.
+The user must still be told that Java or a system package may be installed.
+`--portable` skips the package manager; `epubcheck_runner.py` finds the jar
+automatically, or set `EPUBCHECK_JAR`. Full OS matrix:
+`references/epubcheck-setup.md`.
 
 **If the user wants official validation and no local EPUBCheck exists**, ask
 before doing anything external:
@@ -336,26 +277,16 @@ python3 <skill-dir>/scripts/convert_script.py book.epub --to s2tw --dry-run
 ```
 
 Modes: `s2t`, `t2s`, `s2tw`, `s2twp`, `tw2s`, `tw2sp`, `s2hk`, `hk2s`, `t2tw`,
-`t2hk`. The script needs OpenCC:
+`t2hk`. Needs OpenCC: `pip install opencc-python-reimplemented`, or
+`uv run --with opencc-python-reimplemented python convert_script.py ...`.
 
-```bash
-pip install opencc-python-reimplemented
-# or, without a permanent install:
-uv run --with opencc-python-reimplemented python convert_script.py ...
-```
-
-The converter changes **visible text only**: HTML text nodes, OPF metadata text,
-NCX labels, and `lang`/`dc:language`. It leaves tags, attributes, ids, hrefs,
-file names, CSS, `dc:identifier`, and dates untouched, so links and styles keep
-working. `<script>`/`<style>` and (by default) `<code>`/`<pre>` are skipped; use
-`--include-code` if prose lives in those tags.
-
-The source is read-only; the default output is `<name>（繁体版）.epub` or
-`<name>（简体版）.epub`. Existing output requires `--force`. Run
-`validate_epub.py` afterward as usual.
-
-See `references/script-conversion.md` for the exact conversion scope, modes, and
-limitations.
+It changes **visible text only**: HTML text nodes, OPF metadata text, NCX
+labels, and `lang`/`dc:language`. It leaves tags, attributes, ids, hrefs, file
+names, CSS, `dc:identifier`, and dates untouched; `<script>`/`<style>` and (by
+default) `<code>`/`<pre>` are skipped (use `--include-code` if prose lives
+there). Output defaults to `<name>（繁体版）.epub` / `<name>（简体版）.epub`;
+the source is read-only and existing output requires `--force`. Validate after.
+Details: `references/script-conversion.md`.
 
 ## Step 3.5 — Spot-check the content against the source
 
@@ -401,69 +332,30 @@ Tell the user exactly what to test:
 If the reader still fails, return to diagnosis with the new observation. Do not
 re-run the same repair blindly.
 
-## What the built-in checks cover
+## Built-in checks and diagnostic codes
 
-| Code | Meaning | Auto-fix |
-|---|---|---|
-| `NOTE-PRIVATE` | notes only in private attributes | `footnotes` |
-| `NOTE-NUMBERED-TOP` | numbered `[n]` links point at the chapter top | `endnotes` |
-| `NOTE-ICON-IMAGE` | “注” is a standalone `<sup><img>` with no link | `note-icons` |
-| `NOTE-ICON-UNMAPPED` | icon/list counts differ; mapping would be guesswork | report only |
-| `PAGE-AD` | strong ad terms + public-account funnel; copyright/colophon pages suppressed | `--remove-ads` / `--remove-pages` |
-| `PAGE-DUPLICATE` | two pages have nearly identical content | `--remove-pages`; `--remove-ads` when ad-related |
-| `TEXT-CJK-SPACE` | systematic spaces inside Chinese words (PDF line-wrap artefacts) | `--fix cjk-spaces` / `pdf-artifacts` (opt-in) |
-| `TEXT-PDF-ARTIFACT` | PDF dashes, ellipses, ASCII punctuation, middle dots, straight/reversed quotes | `--fix pdf-artifacts` (opt-in) |
-| `TEXT-PUNCT-AMBIG` | repeated/mixed `!!`, `？！`, `！?` — could be expressive | report only; verify against PDF |
-| `NOTE-NOTEREF-DANGLING` | noteref points to a missing file/anchor | report only |
-| `NOTE-ORPHAN` | a footnote is never referenced | report only |
-| `NOTE-NOTEREF-TARGET` | noteref points at an element that is not a footnote | report only |
-| `CSS-TOOLTIP` | `content:attr(...)` tooltip / `.pcalibre1:hover` black box | `css` |
-| `COVER-MISSING` | no cover metadata, but a plausible cover image exists (or none found) | `cover` when a candidate exists |
-| `COVER-COMPAT` | EPUB3 `cover-image` only; no legacy `<meta name="cover">` (iReader may not show cover) | `cover` |
-| `OPF-VERSION` | EPUB2, or an unknown version | `epub3` |
-| `OPF-METADATA` | missing title/language/identifier/`dcterms:modified` | `epub3` / `metadata` |
-| `OPF-MANIFEST` | missing files, duplicate ids/hrefs | report only (case: `resources`) |
-| `OPF-SPINE` | empty spine or invalid idref | report only |
-| `NAV-MISSING` / `NAV-BROKEN` | EPUB3 nav absent or dangling | `nav` |
-| `NCX-MISSING` / `NCX-BROKEN` | NCX absent or dangling | `nav` (generation) / report |
-| `XHTML-NS-EPUB` | `epub:type` without `xmlns:epub` | `epub3` |
-| `XHTML-LANG` | language metadata contradicts the text | `language` |
-| `XHTML-TITLE` | `<title>` empty or numeric | `titles` |
-| `XML-PARSE` / `XML-ENTITY` | not well-formed / undeclared entity | `entities` (entity only) |
-| `ID-DUPLICATE` | duplicate id in one document | report only |
-| `LINK-DANGLING` | internal anchor/file missing | report only |
-| `LINK-CASE` | path differs only by case | `resources` |
-| `RESOURCE-MISSING` | image/font/CSS missing | report only |
-| `ENC-NON-UTF8` | document uses a legacy encoding | `encoding` |
-| `PKG-MIMETYPE` / `PKG-CONTAINER` / `PKG-ENCRYPTION` | packaging or DRM problem | `packaging` / stop |
+Each finding in the diagnose/validate report already carries a Chinese message
+and, when fixable, a `可修复项` line — follow those first. The full code table
+(code → meaning → auto-fix) is in `references/diagnostic-codes.md`. Common
+mappings: `NOTE-PRIVATE` → `footnotes`; `NOTE-NUMBERED-TOP` → `endnotes`;
+`NOTE-ICON-IMAGE` → `note-icons`; `PAGE-AD` → `--remove-ads`; `TEXT-CJK-SPACE` /
+`TEXT-PDF-ARTIFACT` → opt-in `pdf-artifacts`; `COVER-MISSING` / `COVER-COMPAT`
+→ opt-in `cover`; `TEXT-PUNCT-AMBIG`, `ID-DUPLICATE`, `LINK-DANGLING`,
+`RESOURCE-MISSING`, `NOTE-ORPHAN` → report only.
 
-## Footnote repair in one paragraph
+## Footnote repair at a glance
 
-The flagship case is a WeRead/微信读书 export repackaged by calibre: every note
-is an empty `<span class="pcalibre pcalibre1" data-wr-footernote="…"></span>`.
-Nothing is clickable, and only WeRead can read the attribute. The repair turns
-each span into a standard EPUB3 noteref and appends a per-file
-`<section epub:type="footnotes">` with one `<aside epub:type="footnote">` per
-note and a back-link. Notes are numbered per document because a chapter split
-across two files cannot rely on cross-file popups in every reader. See
-`references/footnote-repair.md` for the exact markup, numbering rationale, and
-reader matrix.
-
-Two other layouts are common in Chinese trade e-books:
-
-- **Numbered endnotes**: body links look like `<a href="#filepos123"><span>[3]</span></a>`
-  and all point at the chapter top; the real notes are paragraphs after a
-  “注释” heading, each starting with its own `[n]` link. `endnotes` adds an id to
-  each note paragraph, converts it to an `<aside epub:type="footnote">`, and
-  rewrites the body link to the matching note. Chapters split across files and
-  note numbers that repeat in a later chapter are handled by choosing the note
-  section that covers the most numbers for that body file.
-- **Inline `<sup><img>` “注” icons**: each icon is an image with no link, and the
-  matching note is one of the single-item `<ol>` lists nearby. `note-icons` maps
-  them in document order and only when the icon/list counts match.
-
-See `references/numbered-endnotes.md` for the exact patterns, the coverage-based
-mapping rule, and the ad-page removal workflow.
+The flagship WeRead/微信读书 layout uses empty
+`<span data-wr-footernote="…"></span>` notes that only WeRead reads; `footnotes`
+turns each into a standard EPUB3 noteref and appends a per-file
+`<section epub:type="footnotes">` with `<aside epub:type="footnote">` and
+back-links. `endnotes` handles numbered `[n]` links pointing at chapter tops
+(real notes are paragraphs after a “注释” heading), mapping the note section
+that covers the most numbers for that body file. `note-icons` turns standalone
+`<sup><img>` “注” icons into links to nearby single-item `<ol>` notes, only when
+counts match. Exact markup, mapping rules and guards:
+`references/footnote-repair.md`, `references/numbered-endnotes.md`; worked
+examples: `examples/cases.md`.
 
 ## Reporting template
 
@@ -488,70 +380,35 @@ Apple Books / 掌阅各测一处；失败时把截图发回。
 
 ## Limitations
 
-- Dangling note targets are **reported, not guessed**. Guessing could attach the
-  wrong note.
-- Duplicate IDs are **reported, not renamed**. Renaming can break external links.
-- Missing images/fonts are **reported, not fabricated**.
-- Notes in a separate endnotes file with no links are reported; relinking them
-  requires content-level judgement.
-- `endnotes` only converts a body link when its number has a note paragraph in
-  the note section that covers that body file. Partial mappings are logged, not
-  forced.
-- `note-icons` maps `<sup><img>` icons to single-item `<ol>` notes in document
-  order, and only when the counts are equal. A mismatch is reported.
-- `--remove-pages` is explicit. The skill flags ad-like pages (`PAGE-AD`) but
-  does not delete them until the user agrees and passes their hrefs.
-- `--remove-ads` only auto-proposes pages scoring ≥ 0.80; it prints the plan by
-  default and requires `--yes` to delete. Low-confidence pages stay report-only.
-  Ordinary duplicate chapters are not auto-deleted.
-- `--fix all` fills missing metadata from the filename, detected language, and a
-  fresh UUID. Review those values with the user.
-- EPUB2 → 3 upgrade is minimal by design: manifest order, spine order, original
-  CSS, NCX, and `guide` are preserved.
-- The online EPUBCheck path depends on a third-party website's availability and
-  file-size limits; the local path is preferred.
-- Simplified/Traditional conversion is optional and needs OpenCC. It leaves ids,
-  hrefs, file names, CSS `content` strings, and `dc:identifier` unchanged by
-  design; proper nouns and regional vocabulary still need review.
-- PDF cleanup is opt-in (`cjk-spaces` for spacing only, `pdf-artifacts` for the
-  full set) and works on text nodes and NCX labels. It leaves spaces between
-  Latin and Han text alone, so mixed-language spacing that the typesetter
-  intended is preserved. It does not process DRM-protected books.
-- `pdf-artifacts` is rule-based: dashes, ellipses, ASCII punctuation in a Han
-  context, common middle-dot variants, straight quotes and clearly reversed
-  curly quotes. Repeated or mixed sentence punctuation (`!!`, `？！`, `！?`) is
-  reported as `TEXT-PUNCT-AMBIG` and left unchanged because it may be
-  intentional; verify against the original PDF. `一一` is only converted to
-  `——` outside common legitimate patterns (`唯一一个`, `一一展示`, …).
-- `cover` is opt-in and heuristic. It only declares an image already in the
-  book (guide cover → first large portrait image at the top of an early spine
-  document → filename containing `cover`); it does not create or edit artwork.
-  If no candidate is found, `COVER-MISSING` stays report-only. The generated
-  `cover.xhtml` is prepended to the spine without deleting an existing inline
-  cover image. For EPUB3-only cover declarations it only adds the legacy
-  compatibility metadata and, when no cover page exists yet, a cover page.
+- Report-only, never guessed: dangling note targets, duplicate IDs, missing
+  images/fonts, unmapped endnotes/icons, `TEXT-PUNCT-AMBIG`, ordinary duplicate
+  chapters.
+- `--remove-pages` is explicit; `--remove-ads` only auto-proposes pages ≥ 0.80
+  and needs `--yes`. `--fix all` fills metadata from filename/language/a fresh
+  UUID — review with the user.
+- `endnotes` only maps a number when a note paragraph exists in the chosen
+  note section (partial mappings logged); `note-icons` only when counts match.
+- PDF cleanup is opt-in and rule-based: repeated/mixed `!!`/`？！`/`！?` and
+  common `一一` phrases stay; Latin–Han spaces stay; broken quotes and OCR
+  errors need manual review.
+- `cover` only declares an existing image (never creates/edits artwork), may
+  duplicate an inline cover image, and leaves `COVER-MISSING` report-only with
+  no candidate.
+- EPUB2 → 3 upgrade is minimal; conversion is optional (OpenCC), leaves
+  ids/hrefs/file names/CSS `content`/`dc:identifier` unchanged; proper nouns
+  need review. Online EPUBCheck depends on a third-party site; DRM is ignored.
 
 ## Files
 
 ```
-scripts/epub_lib.py          shared parser/analyzer/zip writer
-scripts/diagnose_epub.py     read-only triage (--profile, --deep, --json)
-scripts/repair_epub.py       conservative repair (--fix, --dry-run, --force)
-scripts/spotcheck_epub.py    read-only content spot-check of output vs source
-scripts/validate_epub.py     built-in checks + optional EPUBCheck
-scripts/epubcheck_runner.py  local EPUBCheck detection and JSON summary
-scripts/setup_epubcheck.py   OS detection + guided/automatic EPUBCheck install
-scripts/convert_script.py    optional Simplified/Traditional converter (OpenCC)
-references/triage.md         intake wording and symptom → profile mapping
-references/footnote-repair.md
-references/numbered-endnotes.md
-references/pdf-artifacts.md
-references/cover-repair.md
-references/spot-check.md
-references/script-conversion.md
-references/epub3-upgrade.md
-references/reader-compatibility.md
-references/epubcheck-setup.md
-requirements-convert.txt     optional OpenCC dependency for convert_script.py
-assets/footnote.css          note typography used by repair_epub.py
+scripts/        epub_lib.py, diagnose_epub.py, repair_epub.py,
+                spotcheck_epub.py, validate_epub.py, epubcheck_runner.py,
+                setup_epubcheck.py, convert_script.py
+references/     triage.md, diagnostic-codes.md, footnote-repair.md,
+                numbered-endnotes.md, pdf-artifacts.md, cover-repair.md,
+                spot-check.md, script-conversion.md, epub3-upgrade.md,
+                reader-compatibility.md, epubcheck-setup.md
+examples/       README.md, cases.md, spotcheck-sample.md  (optional, non-normative)
+requirements-convert.txt   optional OpenCC dependency
+assets/footnote.css        note typography used by repair_epub.py
 ```

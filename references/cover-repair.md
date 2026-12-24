@@ -109,26 +109,8 @@ file again so the cached cover is refreshed.
 
 ## Case study
 
-《黑暗精灵系列7《变迁三部曲》》 is an `epubmerge` omnibus of three EPUB2 volumes
-in `content.opf` + `1/`, `2/`, `3/`. Its root OPF had no cover metadata, guide,
-or cover-image property, although `1/main.xhtml` begins with the first volume's
-cover image `1/main-1.jpg` (599×985 JPEG). Diagnosis reported `COVER-MISSING`
-with candidate `1/main-1.jpg`. After `--fix pdf-artifacts,cover`, the output has
-`cover.xhtml` first in the spine, `<meta name="cover" content="a1id4"/>`, and a
-`guide` cover reference; validation still passes with 0 errors. `1/main-1.jpg`
-is the first volume cover; other volumes' covers remain in their own pages.
-
-### EPUB3 cover-image only (iReader)
-
-《黑暗之路四部曲》 is an EPUB3 book with `<item href="cover.jpg" id="cover"
-media-type="image/jpeg" properties="cover-image"/>` in `content.opf`. There is
-no `<meta name="cover">`, no `guide`, and no cover page in the spine; `cover.jpg`
-is not referenced by any XHTML file. Apple Books shows the cover from the
-`cover-image` property, while 掌阅 iReader does not. Diagnosis now reports
-`COVER-COMPAT` with `cover.jpg` (422×714) as the declared image; `--fix cover`
-writes `<meta name="cover" content="cover"/>`, `cover.xhtml` first in the spine
-that displays `cover.jpg`, and a `guide` cover reference, while keeping the
-EPUB3 `cover-image` property.
+See `examples/cases.md` for the epubmerge omnibus and EPUB3 cover-image-only
+(iReader) walkthroughs.
 
 ## Limitations
 
