@@ -1,7 +1,7 @@
 ---
 name: epub-repair
 description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump back to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, PDF-conversion artefacts (extra spaces inside Chinese words, ----/ーー dashes, ASCII punctuation, mismatched quotes), dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, missing cover metadata or EPUB3-only cover metadata that older readers ignore (Apple Books/iReader show no cover), and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, PDF 转换, 中文空格, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
-version: 1.5.1
+version: 1.6.0
 compatibility: Core repair is Python 3.9+ standard library only. The optional Simplified/Traditional converter needs OpenCC (`opencc-python-reimplemented`); EPUBCheck is optional and installs only with user consent.
 ---
 
@@ -357,6 +357,31 @@ The source is read-only; the default output is `<name>（繁体版）.epub` or
 See `references/script-conversion.md` for the exact conversion scope, modes, and
 limitations.
 
+## Step 3.5 — Spot-check the content against the source
+
+Structural validation can pass while a content-level repair chose the wrong
+note, cover image or punctuation. After repairing (and after any conversion),
+run the read-only spot-check on the source and the output:
+
+```bash
+python3 <skill-dir>/scripts/spotcheck_epub.py book.epub "book（修复版）.epub"
+```
+
+- `--fix auto` detects the content fix groups from the difference between the
+  two files; `--fix cjk-spaces,cover` names them explicitly (`--fix convert`
+  for the converter, `ads` for `--remove-ads`).
+- It samples at most 2 representative spots per group (`--samples N`, max 5)
+  and prints location, before/after text and residual counts; output stays
+  bounded.
+- Exit code `0` = all sampled checks passed, `1` = anomaly, `2` = could not run.
+- If a group reports 异常, do not claim success: report the failed spot, fix
+  or revert that group, then rerun `validate_epub.py`. See
+  `references/spot-check.md` for the per-group rules and anomaly handling.
+- Do not use `unzip` + `grep` for this; shell regexes with `\u` ranges give
+  false hits on macOS. Pure structural groups (`epub3`, `nav`, `css`, `titles`,
+  `language`, `entities`, `resources`, `metadata`, `packaging`) are covered by
+  `validate_epub.py` and need no content spot-check.
+
 ## Step 4 — Real-device verification
 
 Tell the user exactly what to test:
@@ -455,7 +480,7 @@ Use a short, concrete structure:
 做了什么、没做什么、为什么。
 
 ## 验证
-内置校验结果；EPUBCheck 是否运行；未修项。
+内置校验结果；抽查样本（位置 + 修复前后）；EPUBCheck 是否运行；未修项。
 
 ## 你需要做的
 Apple Books / 掌阅各测一处；失败时把截图发回。
@@ -512,6 +537,7 @@ Apple Books / 掌阅各测一处；失败时把截图发回。
 scripts/epub_lib.py          shared parser/analyzer/zip writer
 scripts/diagnose_epub.py     read-only triage (--profile, --deep, --json)
 scripts/repair_epub.py       conservative repair (--fix, --dry-run, --force)
+scripts/spotcheck_epub.py    read-only content spot-check of output vs source
 scripts/validate_epub.py     built-in checks + optional EPUBCheck
 scripts/epubcheck_runner.py  local EPUBCheck detection and JSON summary
 scripts/setup_epubcheck.py   OS detection + guided/automatic EPUBCheck install
@@ -521,6 +547,7 @@ references/footnote-repair.md
 references/numbered-endnotes.md
 references/pdf-artifacts.md
 references/cover-repair.md
+references/spot-check.md
 references/script-conversion.md
 references/epub3-upgrade.md
 references/reader-compatibility.md
