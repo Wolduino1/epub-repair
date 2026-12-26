@@ -4,3 +4,14 @@ __pycache__/
 .venv/
 .idea/
 .vscode/
+
+# Local test and tooling artifacts (tests live outside this repository)
+tests/
+test_*.py
+*_test.py
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
