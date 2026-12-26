@@ -254,7 +254,7 @@ before doing anything external:
 
 - If the user chooses manual upload, wait for the report and summarize it.
 - If the user explicitly allows browser/computer-use and the capability is
-  available, use the `cherry-browser` or `cherry-computer` skill to open
+  available, use the available browser or computer-use tool to open
   epubcheck.net, upload, and read the result. Respect a stop request immediately.
 - If the user prefers a local install, point them to the official EPUBCheck
   releases or their OS package manager. Do not hardcode a macOS-only command.
