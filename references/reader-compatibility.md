@@ -30,6 +30,11 @@ That is the widest common denominator. This file records what to expect.
   `repair_epub.py --fix cover` adds the legacy metadata and reuses or creates a
   `cover.xhtml` page, keeping the EPUB3 `cover-image` property for Apple Books.
 
+- Progress/chapter display is spine-based: a valid EPUB whose whole body is one
+  XHTML document (many NCX/nav entries pointing at anchors in that file) shows
+  a single chapter whose name comes from the first TOC entry. Diagnosis reports
+  `SPINE-SINGLE-DOC`; `repair_epub.py --fix split` splits at top-level TOC
+  boundaries. Remove the old import before checking the new progress display.
 - Native support for standard EPUB3 footnote popups was observed on iReader
   Neo 2: tapping a noteref shows the note and a “前往脚注 →” link.
 - No `class="zhangyue-footnote"` or `zy-footnote` private markup is needed.

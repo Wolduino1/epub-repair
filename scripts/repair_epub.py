@@ -50,6 +50,7 @@ ALL_FIXES = [
     "packaging",
     "cjk-spaces",
     "pdf-artifacts",
+    "split",
 ]
 SAFE_FIXES = [
     "footnotes",
@@ -283,6 +284,393 @@ def fix_entities(book: L.EpubBook, log) -> int:
     if total:
         book.reload_docs()
     return total
+
+
+# --- single-document chapter split ------------------------------------------
+
+PAGE_BREAK_END_RE = re.compile(
+    r"\s*<br\b[^>]*\bstyle\s*=\s*([\"'])[^\"']*\bpage-break-after\s*:\s*always\b"
+    r"[^\"']*\1[^>]*/?>\s*(?:<div\b[^>]*>\s*</div\s*>)?\s*$",
+    re.I,
+)
+REF_ATTR_RE = re.compile(
+    r"(?<![\w:.-])((?:xlink:)?(?:href|src)\s*=\s*)([\"'])([^\"']*)\2",
+    re.I,
+)
+
+
+def _line_indent(text: str, pos: int) -> str:
+    start = text.rfind("\n", 0, pos) + 1
+    prefix = text[start:pos]
+    return prefix if not prefix.strip() else ""
+
+
+def _replace_tag_attr(tag: str, name: str, value: str) -> str:
+    pattern = re.compile(
+        r"(\b%s\s*=\s*)([\"'])[^\"']*\2" % re.escape(name), re.I
+    )
+    escaped = L.escape_attr(value)
+    if pattern.search(tag):
+        return pattern.sub(
+            lambda m: m.group(1) + '"' + escaped + '"', tag, count=1
+        )
+    return re.sub(
+        r"(\s*/?>)$", ' %s="%s"\\1' % (name, escaped), tag, flags=re.I
+    )
+
+
+def _split_unique_path(base_rel: str, index: int, used_lower: set) -> str:
+    directory, filename = posixpath.split(base_rel)
+    stem, ext = posixpath.splitext(filename)
+    number = index
+    while True:
+        name = "%s_part%02d%s" % (stem, number, ext)
+        candidate = posixpath.join(directory, name) if directory else name
+        if candidate.lower() not in used_lower:
+            used_lower.add(candidate.lower())
+            return candidate
+        number += 1
+
+
+def _split_unique_id(base: str, index: int, used: set) -> str:
+    number = index
+    while True:
+        candidate = "%s_s%02d" % (base, number)
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+        number += 1
+
+
+def _set_document_title(prefix: str, label: str) -> str:
+    title = L.escape_text(label or "")
+    if re.search(r"<title\b[^>]*>.*?</title\s*>", prefix, re.S | re.I):
+        return re.sub(
+            r"<title\b[^>]*>.*?</title\s*>",
+            lambda _m: "<title>%s</title>" % title,
+            prefix,
+            count=1,
+            flags=re.S | re.I,
+        )
+    if re.search(r"</head\s*>", prefix, re.I):
+        return re.sub(
+            r"</head\s*>",
+            lambda _m: "<title>%s</title>\n</head>" % title,
+            prefix,
+            count=1,
+            flags=re.I,
+        )
+    return prefix
+
+
+def _rewrite_ref_attrs(text: str, resolver):
+    count = 0
+
+    def repl(match):
+        nonlocal count
+        prefix, quote, value = match.group(1), match.group(2), match.group(3)
+        new_value = resolver(value)
+        if new_value is None or new_value == value:
+            return match.group(0)
+        count += 1
+        return prefix + quote + L.escape_attr(new_value) + quote
+
+    return REF_ATTR_RE.sub(repl, text), count
+
+
+def _part_for_pos(starts, pos: int) -> int:
+    low, high = 0, len(starts) - 1
+    while low < high:
+        mid = (low + high + 1) // 2
+        if starts[mid] <= pos:
+            low = mid
+        else:
+            high = mid - 1
+    return low
+
+
+def fix_split(book: L.EpubBook, log) -> int:
+    """Split a single-file book at its top-level TOC anchors (opt-in)."""
+    plan = L.split_plan(book)
+    if not plan.get("detected"):
+        return 0
+    doc_rel = str(plan.get("doc") or "")
+    if not plan.get("safe"):
+        log_add(
+            log,
+            "[split] 无法自动拆分 %s：%s"
+            % (doc_rel, plan.get("reason") or "结构不安全"),
+        )
+        return 0
+    text = book.read_text(doc_rel)
+    try:
+        ET.fromstring(text)
+    except ET.ParseError as exc:
+        log_add(log, "[split] 跳过 %s：不是良构 XML（%s）" % (doc_rel, exc))
+        return 0
+
+    entries = list(plan.get("entries") or [])
+    body_start = int(plan.get("body_start") or 0)
+    body_end = int(plan.get("body_end") or 0)
+    if not entries or body_end <= body_start:
+        return 0
+
+    original_title = ""
+    title_match = re.search(
+        r"<title\b[^>]*>(.*?)</title\s*>", text, re.S | re.I
+    )
+    if title_match:
+        original_title = L.strip_tags(title_match.group(1))
+
+    segments = []
+    front_end = int(entries[0]["tag_start"])
+    front_text = text[body_start:front_end]
+    if front_text.strip():
+        front_label = (
+            original_title or first_heading(front_text) or "卷首"
+        )
+        segments.append(
+            {
+                "start": body_start,
+                "end": front_end,
+                "label": front_label,
+                "body": front_text,
+            }
+        )
+    for idx, entry in enumerate(entries):
+        start = int(entry["tag_start"])
+        end = (
+            int(entries[idx + 1]["tag_start"])
+            if idx + 1 < len(entries)
+            else body_end
+        )
+        segments.append(
+            {
+                "start": start,
+                "end": end,
+                "label": str(entry.get("label") or "未命名章节"),
+                "body": text[start:end],
+            }
+        )
+    if len(segments) < 2:
+        return 0
+
+    # Remove only a page-break separator that sits exactly at a segment end.
+    page_breaks = 0
+    for segment in segments:
+        match = PAGE_BREAK_END_RE.search(segment["body"])
+        if match:
+            segment["body"] = segment["body"][: match.start()]
+            page_breaks += 1
+
+    prefix = text[:body_start]
+    suffix = text[body_end:]
+
+    original_item = book.manifest_item_for_path(doc_rel)
+    if not original_item or not original_item.get("id"):
+        log_add(log, "[split] 跳过：找不到正文文档的 manifest 项")
+        return 0
+    original_id = str(original_item.get("id"))
+
+    used_lower = {path.lower() for path in book.file_set}
+    for item in book.manifest:
+        resolved = book.resolve(
+            book.opf_path, str(item.get("href") or "")
+        )
+        if resolved:
+            used_lower.add(resolved[0].lower())
+    part_paths = [doc_rel]
+    for idx in range(1, len(segments)):
+        part_paths.append(
+            _split_unique_path(doc_rel, idx + 1, used_lower)
+        )
+    used_ids = {str(item.get("id") or "") for item in book.manifest}
+    part_ids = [original_id]
+    for idx in range(1, len(segments)):
+        part_ids.append(
+            _split_unique_id(original_id, idx + 1, used_ids)
+        )
+
+    starts = [int(segment["start"]) for segment in segments]
+    id_parts = {}
+    for match in L.ID_RE.finditer(text, body_start, body_end):
+        value = (
+            match.group(2) if match.group(2) is not None else match.group(3)
+        )
+        id_parts.setdefault(value, _part_for_pos(starts, match.start()))
+
+    new_texts = []
+    content_links = 0
+    for idx, segment in enumerate(segments):
+        part_prefix = _set_document_title(prefix, segment["label"])
+        doc_text = part_prefix + segment["body"] + suffix
+
+        def body_resolver(value, current=idx):
+            stripped = value.strip()
+            if not stripped or L.is_external_href(stripped):
+                return None
+            target = book.resolve(doc_rel, value)
+            if target is None:
+                return None
+            path, fragment = target
+            if path != doc_rel or not fragment:
+                return None
+            target_idx = id_parts.get(fragment)
+            if target_idx is None:
+                return None
+            if target_idx == current:
+                return "#" + fragment
+            return rel_href_from_dir(
+                posixpath.dirname(part_paths[current]),
+                part_paths[target_idx],
+                fragment,
+            )
+
+        doc_text, links = _rewrite_ref_attrs(doc_text, body_resolver)
+        content_links += links
+        try:
+            ET.fromstring(doc_text)
+        except ET.ParseError as exc:
+            log_add(
+                log,
+                "[split] 无法安全拆分：拆出的文档不是良构 XML（%s）" % exc,
+            )
+            return 0
+        new_texts.append(doc_text)
+
+    opf = book.opf_text
+    item_match = None
+    for match in re.finditer(r"<item\b([^>]*?)/?>", opf, re.I):
+        attrs = L.parse_attrs(match.group(1))
+        if attrs.get("id") == original_id:
+            item_match = match
+            break
+    if item_match is None:
+        log_add(log, "[split] 跳过：OPF manifest 中找不到原正文项")
+        return 0
+    item_indent = _line_indent(opf, item_match.start())
+    item_tags = [item_match.group(0)]
+    for idx in range(1, len(part_paths)):
+        tag = _replace_tag_attr(
+            item_match.group(0), "id", part_ids[idx]
+        )
+        tag = _replace_tag_attr(
+            tag, "href", rel_href(book.opf_path, part_paths[idx])
+        )
+        item_tags.append(tag)
+    item_sep = "\n" + item_indent if item_indent else "\n"
+    opf = (
+        opf[: item_match.start()]
+        + item_sep.join(item_tags)
+        + opf[item_match.end() :]
+    )
+
+    ref_matches = []
+    for match in re.finditer(r"<itemref\b([^>]*?)/?>", opf, re.I):
+        attrs = L.parse_attrs(match.group(1))
+        if attrs.get("idref") == original_id:
+            ref_matches.append(match)
+    if len(ref_matches) != 1:
+        log_add(
+            log,
+            "[split] 跳过：spine 中正文项引用次数为 %d，无法安全替换"
+            % len(ref_matches),
+        )
+        return 0
+    ref_match = ref_matches[0]
+    ref_indent = _line_indent(opf, ref_match.start())
+    ref_tags = [ref_match.group(0)]
+    for idx in range(1, len(part_ids)):
+        ref_tags.append(
+            '<itemref idref="%s"/>' % L.escape_attr(part_ids[idx])
+        )
+    ref_sep = "\n" + ref_indent if ref_indent else "\n"
+    opf = (
+        opf[: ref_match.start()]
+        + ref_sep.join(ref_tags)
+        + opf[ref_match.end() :]
+    )
+
+    def toc_resolver(value, base_rel):
+        stripped = value.strip()
+        if not stripped or L.is_external_href(stripped):
+            return None
+        target = book.resolve(base_rel, value)
+        if target is None:
+            return None
+        path, fragment = target
+        if path != doc_rel or not fragment:
+            return None
+        idx = id_parts.get(fragment)
+        if idx is None:
+            return None
+        return rel_href_from_dir(
+            posixpath.dirname(base_rel),
+            part_paths[idx],
+            fragment,
+        )
+
+    opf, opf_links = _rewrite_ref_attrs(
+        opf, lambda value: toc_resolver(value, book.opf_path)
+    )
+    try:
+        ET.fromstring(opf)
+    except ET.ParseError as exc:
+        log_add(log, "[split] 跳过：改写后的 OPF 不是良构 XML（%s）" % exc)
+        return 0
+
+    ref_rels = set()
+    for item in book.manifest_by_type("application/x-dtbncx+xml"):
+        resolved = book.resolve(
+            book.opf_path, str(item.get("href") or "")
+        )
+        if resolved and book.exists(resolved[0]) and resolved[0] != doc_rel:
+            ref_rels.add(resolved[0])
+    nav = book.nav_item()
+    if nav:
+        resolved = book.resolve(
+            book.opf_path, str(nav.get("href") or "")
+        )
+        if resolved and book.exists(resolved[0]) and resolved[0] != doc_rel:
+            ref_rels.add(resolved[0])
+    for rel in book.docs:
+        if rel != doc_rel:
+            ref_rels.add(rel)
+
+    toc_updates = {}
+    toc_links = 0
+    for rel in sorted(ref_rels):
+        new_toc, count = _rewrite_ref_attrs(
+            book.read_text(rel),
+            lambda value, base=rel: toc_resolver(value, base),
+        )
+        if count:
+            toc_updates[rel] = new_toc
+            toc_links += count
+
+    for path, doc_text in zip(part_paths, new_texts):
+        book.write_text(path, doc_text)
+    book.write_text(book.opf_path, opf)
+    for rel, new_toc in toc_updates.items():
+        book.write_text(rel, new_toc)
+    book.manifest = []
+    book.spine = []
+    book.spine_toc = ""
+    book._parse_opf()
+    book.reload_docs()
+
+    log_add(
+        log,
+        "[split] %s：按 %d 个顶层目录项拆为 %d 个文档（新增 %d 个）"
+        % (doc_rel, len(entries), len(part_paths), len(part_paths) - 1),
+    )
+    log_add(
+        log,
+        "[split] OPF manifest/spine 更新；改写正文链接 %d 条、其他文档/目录/导航链接 %d 条、"
+        "OPF 链接 %d 条；移除段尾分页符 %d 处"
+        % (content_links, toc_links, opf_links, page_breaks),
+    )
+    return len(part_paths) - 1
 
 
 def fix_cjk_spaces(book: L.EpubBook, log) -> int:
@@ -2091,6 +2479,10 @@ def main(argv=None) -> int:
         return 2
 
     fixes = parse_fixes(args.fix)
+    # Splitting is safest after undeclared HTML entities are normalized to
+    # numeric references, so every split part is well-formed XML.
+    if "split" in fixes:
+        fixes.add("entities")
     # Standard noteref/aside markup needs the EPUB3 namespace, a nav document,
     # and an EPUB3 package; asking for footnotes alone should still produce a
     # usable book rather than invalid semantics.
@@ -2169,6 +2561,8 @@ def main(argv=None) -> int:
             fix_encoding(book, log)
         if "entities" in fixes:
             fix_entities(book, log)
+        if "split" in fixes:
+            fix_split(book, log)
         if "cjk-spaces" in fixes:
             fix_cjk_spaces(book, log)
         if "pdf-artifacts" in fixes:

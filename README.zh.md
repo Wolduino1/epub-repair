@@ -12,6 +12,7 @@
 - 修复失效的脚注和尾注，包括微信读书 `data-wr-footernote` 导出、数字尾注和“注”图片图标
 - 可选 PDF 转换痕迹清理：中文词间空格、破折号、省略号、标点、引号、间隔号
 - 可选封面修复：声明已有图片、添加封面页，并为 Apple Books 和掌阅 iReader 写入 EPUB3 `cover-image` 元数据
+- 可选单文件拆章：把整本书压在一个 spine 文档里的 EPUB 按顶层目录边界拆成分章文档，并改写链接与 manifest/spine
 - 通过 `--remove-ads` 预览、`--yes` 执行高置信度广告页/重复页删除
 - 内置校验；可选本地 EPUBCheck；只读的源文件/成品内容抽查
 - 可选的简繁转换（依赖 OpenCC）
@@ -64,6 +65,7 @@ python3 scripts/spotcheck_epub.py book.epub "book（修复版）.epub"
 - `--fix cjk-spaces`：清除中文词语内部的 PDF 换行空格
 - `--fix pdf-artifacts`：完整清理 PDF 转换痕迹（包含 `cjk-spaces`）
 - `--fix cover`：修复缺失封面或仅 EPUB3 的封面元数据
+- `--fix split`：按顶层目录边界拆分单文件整本 EPUB
 - `--remove-ads`：预览高置信度广告页/重复页删除；加 `--yes` 执行
 - `-o <path>`：指定输出路径
 - `--force`：允许覆盖已有输出文件（使用前请先询问用户）

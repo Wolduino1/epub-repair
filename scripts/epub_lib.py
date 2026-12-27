@@ -1721,6 +1721,339 @@ def ncx_title_map(entries: Sequence[Dict[str, object]]) -> Dict[str, str]:
     return mapping
 
 
+# --- single-document chapter split planning ----------------------------------
+
+SPLIT_BLOCK_TAGS = {
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "div",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "ul",
+}
+_TAG_SCAN_RE = re.compile(
+    r"<!--.*?-->|<\?.*?\?>|<!\[CDATA\[.*?\]\]>|<![^>]*>|</?\s*[A-Za-z][^>]*>",
+    re.S,
+)
+
+
+def linear_spine_paths(book: "EpubBook") -> List[str]:
+    """Return content-document paths in spine order, skipping linear="no"."""
+    non_linear = set()
+    for match in re.finditer(r"<itemref\b([^>]*?)/?>", book.opf_text or "", re.I):
+        attrs = parse_attrs(match.group(1))
+        if attrs.get("idref") and attrs.get("linear", "").lower() == "no":
+            non_linear.add(attrs["idref"])
+    id_to_path: Dict[str, str] = {}
+    for item in book.manifest:
+        resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+        if resolved:
+            id_to_path[str(item.get("id") or "")] = resolved[0]
+    out: List[str] = []
+    seen = set()
+    for idref in book.spine:
+        if idref in non_linear:
+            continue
+        rel = id_to_path.get(idref)
+        if rel and rel in book.docs and rel not in seen:
+            out.append(rel)
+            seen.add(rel)
+    return out
+
+
+def parse_nav_toc(text: str) -> List[Dict[str, object]]:
+    """Parse top-level entries of an EPUB3 nav document's toc nav."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return []
+    toc_nav = None
+    for el in root.iter():
+        if localname(el.tag) != "nav":
+            continue
+        etype = (
+            el.get("{%s}type" % EPUB_NS)
+            or el.get("type")
+            or ""
+        )
+        role = el.get("role") or ""
+        if "toc" in etype.split() or "doc-toc" in role.split():
+            toc_nav = el
+            break
+    if toc_nav is None:
+        return []
+    ol = next((el for el in toc_nav.iter() if localname(el.tag) == "ol"), None)
+    if ol is None:
+        return []
+    entries: List[Dict[str, object]] = []
+    for li in list(ol):
+        if localname(li.tag) != "li":
+            continue
+        anchor = next(
+            (
+                el
+                for el in li.iter()
+                if localname(el.tag) == "a" and (el.get("href") or "").strip()
+            ),
+            None,
+        )
+        if anchor is None:
+            continue
+        entries.append(
+            {
+                "label": normalize_space("".join(anchor.itertext())),
+                "src": anchor.get("href") or "",
+                "children": [],
+            }
+        )
+    return entries
+
+
+def _toc_sources(book: "EpubBook") -> List[Tuple[str, str, List[Dict[str, object]]]]:
+    sources: List[Tuple[str, str, List[Dict[str, object]]]] = []
+    for item in book.manifest_by_type("application/x-dtbncx+xml"):
+        resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+        if not resolved or not book.exists(resolved[0]):
+            continue
+        try:
+            entries = parse_ncx(book.read_text(resolved[0]))
+        except (ET.ParseError, OSError):
+            continue
+        if entries:
+            sources.append(("ncx", resolved[0], entries))
+    nav = book.nav_item()
+    if nav:
+        resolved = book.resolve(book.opf_path, str(nav.get("href") or ""))
+        if resolved and book.exists(resolved[0]):
+            entries = parse_nav_toc(book.read_text(resolved[0]))
+            if entries:
+                sources.append(("nav", resolved[0], entries))
+    return sources
+
+
+def _id_positions(text: str) -> Tuple[Dict[str, int], Dict[str, int]]:
+    positions: Dict[str, int] = {}
+    counts: Dict[str, int] = {}
+    for match in ID_RE.finditer(text):
+        value = match.group(2) if match.group(2) is not None else match.group(3)
+        counts[value] = counts.get(value, 0) + 1
+        positions.setdefault(value, match.start())
+    return positions, counts
+
+
+def _body_bounds(text: str) -> Optional[Tuple[int, int]]:
+    open_match = re.search(r"<body\b[^>]*>", text, re.I)
+    if not open_match:
+        return None
+    close_match = re.search(r"</body\s*>", text[open_match.end() :], re.I)
+    if not close_match:
+        return None
+    return open_match.end(), open_match.end() + close_match.start()
+
+
+def _tag_start_for_id(
+    text: str, pos: int, body_start: int, body_end: int
+) -> Optional[Tuple[int, str]]:
+    tag_start = text.rfind("<", body_start, pos)
+    if tag_start < 0:
+        return None
+    if text.rfind(">", body_start, pos) > tag_start:
+        return None
+    tag_end = text.find(">", pos, body_end)
+    if tag_end < 0:
+        return None
+    tag_text = text[tag_start : tag_end + 1]
+    if not re.match(r"<\s*[A-Za-z]", tag_text):
+        return None
+    return tag_start, tag_text
+
+
+def _top_level_at(text: str, body_start: int, tag_start: int) -> bool:
+    stack: List[str] = []
+    for match in _TAG_SCAN_RE.finditer(text, body_start, tag_start):
+        token = match.group(0)
+        if token.startswith(("<!--", "<?", "<![CDATA[", "<!")):
+            continue
+        if token.startswith("</"):
+            name = re.match(r"</\s*([A-Za-z][\w:.-]*)", token)
+            if not name:
+                return False
+            tag = localname(name.group(1))
+            if stack and stack[-1] == tag:
+                stack.pop()
+            else:
+                return False
+        else:
+            if token.rstrip().endswith("/>"):
+                continue
+            name = re.match(r"<\s*([A-Za-z][\w:.-]*)", token)
+            if name:
+                stack.append(localname(name.group(1)))
+    return not stack
+
+
+def split_plan(book: "EpubBook") -> Dict[str, object]:
+    """Inspect whether a single-file book can be split at top-level TOC anchors."""
+    plan: Dict[str, object] = {
+        "detected": False,
+        "safe": False,
+        "reason": "",
+        "spine_count": 0,
+        "doc": "",
+        "toc_source": "",
+        "toc_rel": "",
+        "entry_count": 0,
+        "entries": [],
+        "body_start": 0,
+        "body_end": 0,
+    }
+    if book.encryption:
+        plan["reason"] = "文件受 DRM/加密保护"
+        return plan
+    if book.opf_parse_error:
+        plan["reason"] = "OPF 不是良构 XML"
+        return plan
+    docs = linear_spine_paths(book)
+    plan["spine_count"] = len(docs)
+    if len(docs) != 1:
+        plan["reason"] = "线性 spine 内容文档数为 %d，不是 1" % len(docs)
+        return plan
+    doc = docs[0]
+    plan["doc"] = doc
+    if not book.exists(doc):
+        plan["reason"] = "正文文档不存在：%s" % doc
+        return plan
+    nav = book.nav_item()
+    nav_rel = ""
+    if nav:
+        resolved = book.resolve(book.opf_path, str(nav.get("href") or ""))
+        if resolved:
+            nav_rel = resolved[0]
+    if nav_rel == doc:
+        plan["reason"] = "唯一的正文文档同时是 EPUB3 导航文档"
+        return plan
+    text = book.read_text(doc)
+    best = None
+    last_why = "未找到 NCX 或 EPUB3 导航中的顶层目录项"
+    for source, toc_rel, entries in _toc_sources(book):
+        if len(entries) < 2:
+            last_why = "顶层目录项不足 2 个"
+            continue
+        resolved_entries: List[Tuple[str, str]] = []
+        valid = True
+        for entry in entries:
+            label = normalize_space(str(entry.get("label") or ""))
+            src = str(entry.get("src") or "")
+            target = book.resolve(toc_rel, src)
+            if target is None:
+                valid = False
+                last_why = "顶层目录项无法解析：%s" % src
+                break
+            path, fragment = target
+            if path != doc:
+                valid = False
+                last_why = "顶层目录项并非都指向唯一正文文档"
+                break
+            if not fragment:
+                valid = False
+                last_why = "顶层目录项没有片断锚点"
+                break
+            resolved_entries.append((label, fragment))
+        if not valid:
+            continue
+        positions, counts = _id_positions(text)
+        infos = []
+        previous = -1
+        for label, fragment in resolved_entries:
+            if fragment not in positions:
+                valid = False
+                last_why = "目录锚点在正文中不存在：%s" % fragment
+                break
+            pos = positions[fragment]
+            if pos <= previous:
+                valid = False
+                last_why = "目录锚点顺序与文档顺序不一致"
+                break
+            infos.append(
+                {
+                    "label": label or "未命名章节",
+                    "id": fragment,
+                    "pos": pos,
+                    "count": counts.get(fragment, 0),
+                }
+            )
+            previous = pos
+        if valid and len(infos) >= 2:
+            best = (source, toc_rel, infos)
+            break
+    if best is None:
+        plan["reason"] = last_why
+        return plan
+    source, toc_rel, infos = best
+    plan.update(
+        {
+            "detected": True,
+            "toc_source": source,
+            "toc_rel": toc_rel,
+            "entry_count": len(infos),
+            "entries": infos,
+        }
+    )
+    bounds = _body_bounds(text)
+    if not bounds:
+        plan["reason"] = "无法定位 <body> 范围"
+        return plan
+    body_start, body_end = bounds
+    plan["body_start"] = body_start
+    plan["body_end"] = body_end
+    for entry in infos:
+        pos = int(entry["pos"])
+        if not (body_start <= pos < body_end):
+            plan["reason"] = "目录锚点不在 <body> 内：%s" % entry["id"]
+            return plan
+        if int(entry["count"]) > 1:
+            plan["reason"] = "目录锚点 id 重复：%s" % entry["id"]
+            return plan
+        located = _tag_start_for_id(text, pos, body_start, body_end)
+        if located is None:
+            plan["reason"] = "目录锚点不在开始标签内：%s" % entry["id"]
+            return plan
+        tag_start, tag_text = located
+        name_match = re.match(r"<\s*([A-Za-z][\w:.-]*)", tag_text)
+        if not name_match:
+            plan["reason"] = "无法识别目录锚点标签：%s" % entry["id"]
+            return plan
+        tag = localname(name_match.group(1))
+        if tag not in SPLIT_BLOCK_TAGS:
+            plan["reason"] = "目录锚点不是块级元素：%s（<%s>）" % (entry["id"], tag)
+            return plan
+        if not _top_level_at(text, body_start, tag_start):
+            plan["reason"] = "目录锚点嵌套在块级元素内：%s" % entry["id"]
+            return plan
+        entry["tag_start"] = tag_start
+    starts = [int(entry["tag_start"]) for entry in infos]
+    if any(a >= b for a, b in zip(starts, starts[1:])) or starts[0] >= body_end:
+        plan["reason"] = "目录边界无法形成有序分段"
+        return plan
+    plan["safe"] = True
+    return plan
+
+
 # --- analyzer ----------------------------------------------------------------
 
 
@@ -1736,7 +2069,14 @@ PROFILE_PREFIXES = {
         "PAGE-",
     ),
     "encoding": ("ENC-", "XML-ENTITY", "XML-PARSE"),
-    "toc": ("NAV-", "NCX-", "OPF-SPINE", "LINK-DANGLING", "ID-DUPLICATE"),
+    "toc": (
+        "NAV-",
+        "NCX-",
+        "OPF-SPINE",
+        "SPINE-SINGLE-DOC",
+        "LINK-DANGLING",
+        "ID-DUPLICATE",
+    ),
     "layout": ("CSS-", "RESOURCE-", "LINK-", "OPF-METADATA", "PAGE-", "TEXT-", "COVER-"),
 }
 
@@ -1812,6 +2152,7 @@ class Analyzer:
     def _run(self) -> None:
         self._check_package()
         self._check_opf()
+        self._check_single_doc_split()
         self._check_cover()
         self._check_docs()
         self._check_numbered_notes()
@@ -2104,6 +2445,33 @@ class Analyzer:
                         file=resolved[0],
                         evidence=entry.get("label", ""),
                     )
+
+    def _check_single_doc_split(self) -> None:
+        try:
+            plan = split_plan(self.book)
+        except Exception:
+            return
+        if not plan.get("detected"):
+            return
+        doc = str(plan.get("doc") or "")
+        count = int(plan.get("entry_count") or 0)
+        safe = bool(plan.get("safe"))
+        message = (
+            "整本书的 %d 个顶层章节都放在同一个 spine 文档中；"
+            "按 spine 项计章的阅读器会把全书当成一章，进度/章名可能停在第一项。"
+            % count
+        )
+        evidence = "spine=1, top_toc=%d, doc=%s" % (count, doc)
+        if not safe and plan.get("reason"):
+            evidence += "；自动拆分不可用：%s" % plan.get("reason")
+        self._issue(
+            "SPINE-SINGLE-DOC",
+            "warning",
+            message,
+            file=doc,
+            repair="split" if safe else "",
+            evidence=evidence,
+        )
 
     def _check_nav_doc(self, rel: str) -> None:
         book = self.book
@@ -3009,7 +3377,11 @@ class Analyzer:
             return "footnote"
         if any(code.startswith("ENC-") or code == "XML-ENTITY" for code in self.issues):
             return "encoding"
-        if any(code.startswith(("NAV-", "NCX-", "OPF-SPINE")) for code in self.issues):
+        if any(
+            code.startswith(("NAV-", "NCX-", "OPF-SPINE"))
+            or code == "SPINE-SINGLE-DOC"
+            for code in self.issues
+        ):
             return "toc"
         if any(code.startswith("NOTE-") for code in self.issues):
             return "footnote"

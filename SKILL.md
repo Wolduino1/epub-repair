@@ -1,7 +1,7 @@
 ---
 name: epub-repair
-description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, PDF-conversion artefacts (extra spaces inside Chinese words, ----/ーー dashes, ASCII punctuation, mismatched quotes), dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, missing cover metadata or EPUB3-only cover metadata that older readers ignore (Apple Books/iReader show no cover), and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, PDF 转换, 中文空格, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
-version: 1.6.1
+description: Diagnose and repair EPUB e-books that misbehave in readers — footnotes or endnotes that do nothing when tapped, numbered endnotes that jump to the chapter start, notes hidden in private attributes (for example WeRead/微信读书 `data-wr-footernote`), “注” icons that open as standalone images instead of links, black hover boxes, ad pages, PDF-conversion artefacts (extra spaces inside Chinese words, ----/ーー dashes, ASCII punctuation, mismatched quotes), dangling anchors, duplicate IDs, missing EPUB3 navigation, EPUB2 structure, wrong language metadata, non-UTF-8 text, undeclared HTML entities, case-mismatched resource paths, missing cover metadata or EPUB3-only cover metadata that older readers ignore (Apple Books/iReader show no cover), reading progress stuck on one chapter because the whole book is a single spine document, and broken packaging. Also includes an optional Simplified/Traditional Chinese converter for EPUBs. Use this skill whenever the user mentions an `.epub` file, e-book reading problems, 注释/脚注/尾注, 简繁转换/繁体化/简体化, PDF 转换, 中文空格, Apple Books, 掌阅/iReader, Kindle, Thorium, 微信读书导出, or asks to inspect, fix, convert, or repackage an EPUB — even if they don't say "repair". Also use it when an EPUB won't open or fails to import.
+version: 1.7.0
 compatibility: Core repair is Python 3.9+ standard library only. The optional Simplified/Traditional converter needs OpenCC (`opencc-python-reimplemented`); EPUBCheck is optional and installs only with user consent.
 ---
 
@@ -45,7 +45,7 @@ Never re-ask information already present in the prompt.
 - **打开与显示**
   - A. 完全打不开 / 导入失败
   - B. 乱码、缺字
-  - C. 目录、排版、图片异常
+  - C. 目录/排版/图片异常，或进度条、章名总停在第一项
   - D. 书库/阅读器不显示封面（例如 Apple Books、掌阅 iReader）
 - **注释与跳转**
   - E. 注释点了没反应
@@ -84,6 +84,7 @@ python3 <skill-dir>/scripts/diagnose_epub.py book.epub --profile auto
 | Notes do nothing / black box / invisible | `footnote` | private note attributes, noteref targets, note CSS |
 | Garbled text | `encoding` | declared charset, strict decoding, entities |
 | TOC or jumps wrong | `toc` | nav, NCX, spine, anchors |
+| TOC jumps work, but progress/chapter name stays on the first item | `toc` | `SPINE-SINGLE-DOC`; opt-in `--fix split` |
 | Layout / images / fonts | `layout` | CSS, resources, case-mismatched paths, CJK spacing |
 | PDF conversion artefacts (spaces, dashes, punctuation, quotes) | `layout` | `TEXT-CJK-SPACE`, `TEXT-PDF-ARTIFACT`, `TEXT-PUNCT-AMBIG` |
 | No cover in the library (e.g. Apple Books) | `layout` | `COVER-MISSING` + candidate cover image |
@@ -141,6 +142,7 @@ This writes `book（修复版）.epub` next to the input and runs the `safe` set
 | `resources` | repair case-mismatched paths (`Cover.JPG` → `cover.jpg`) | ✅ |
 | `metadata` | fill missing title/language/identifier, add `dcterms:modified` | only `--fix all` or explicit request |
 | `cover` | declare an existing image as cover; add cover page + meta/guide (and EPUB3 `cover-image`) | opt-in `--fix cover` |
+| `split` | split a single-file EPUB at top-level TOC anchors into one document per chapter; rewrite links/NCX/nav/manifest/spine and set `<title>` | opt-in `--fix split` |
 | `packaging` | rewrite the ZIP with `mimetype` first and stored | always |
 
 Useful flags:
@@ -150,6 +152,7 @@ Useful flags:
 --fix footnotes,epub3     # run only selected groups
 --fix safe,pdf-artifacts  # safe set plus full PDF-artifact cleanup
 --fix safe,cover          # safe set plus cover repair
+--fix split               # split a single-file book at top-level TOC boundaries
 --fix all                 # include metadata fills
 --notes-title "本节注释"   # override the notes heading
 --remove-pages "ad.html"  # explicitly drop named page(s) from manifest+spine
@@ -181,6 +184,15 @@ gaps; `TEXT-PDF-ARTIFACT` ≥ 20 non-space hits. Repeated/mixed marks stay
 `TEXT-PUNCT-AMBIG` (report only — verify against PDF). Latin–Latin and
 Latin–Han spaces stay; NCX labels are cleaned. Rules:
 `references/pdf-artifacts.md`.
+
+Single-file split (`split`, opt-in) handles books whose whole body is one
+spine document while the NCX/nav has many top-level chapters; readers that
+count spine items (e.g. 掌阅 iReader) then show one chapter and a progress bar
+stuck on the first TOC entry. `--fix split` splits only at top-level TOC anchors
+that are top-level block elements in document order, rewrites all affected
+links/NCX/nav/OPF references, gives each part its real `<title>`, and verifies
+each part as XML before writing. Unsafe or nested boundaries are refused with a
+reason. Details: `references/single-file-split.md`.
 
 Cover (`cover`, opt-in) handles undeclared cover images (common with epubmerge)
 and EPUB3 covers declared only by `properties="cover-image"` (Apple Books shows
@@ -300,7 +312,7 @@ python3 <skill-dir>/scripts/spotcheck_epub.py book.epub "book（修复版）.epu
 
 - `--fix auto` detects the content fix groups from the difference between the
   two files; `--fix cjk-spaces,cover` names them explicitly (`--fix convert`
-  for the converter, `ads` for `--remove-ads`).
+  for the converter, `ads` for `--remove-ads`, `split` for single-file split).
 - It samples at most 2 representative spots per group (`--samples N`, max 5)
   and prints location, before/after text and residual counts; output stays
   bounded.
@@ -323,7 +335,9 @@ Tell the user exactly what to test:
   `--fix cover`, remove the old import and re-add the repaired file.
 - **掌阅 iReader**: tap the superscript; a native footnote popover should appear,
   usually with a “前往脚注 →” link. If only a jump happens, the note list is
-  still readable — that is an acceptable fallback.
+  still readable — that is an acceptable fallback. For `--fix split`, delete
+  the old import, re-import, and confirm the chapter name/progress follows the
+  current chapter instead of staying on the first TOC item.
 - **Kindle**: EPUB is not read directly by most Kindles; Send to Kindle converts
   it. Footnote behaviour depends on the conversion, so test after conversion.
 - **Thorium / Calibre viewer**: check the popup and the back-link.
@@ -394,6 +408,11 @@ Apple Books / 掌阅各测一处；失败时把截图发回。
 - `cover` only declares an existing image (never creates/edits artwork), may
   duplicate an inline cover image, and leaves `COVER-MISSING` report-only with
   no candidate.
+- `split` only works on one linear spine document with a flat, ordered top-level
+  TOC whose anchors are top-level block elements; nested/inline boundaries,
+  duplicate anchors and non-well-formed markup are refused, not guessed. It
+  changes file structure, so re-import on the reader if its library caches
+  progress.
 - EPUB2 → 3 upgrade is minimal; conversion is optional (OpenCC), leaves
   ids/hrefs/file names/CSS `content`/`dc:identifier` unchanged; proper nouns
   need review. Online EPUBCheck depends on a third-party site; DRM is ignored.
@@ -407,7 +426,7 @@ scripts/        epub_lib.py, diagnose_epub.py, repair_epub.py,
 references/     triage.md, diagnostic-codes.md, footnote-repair.md,
                 numbered-endnotes.md, pdf-artifacts.md, cover-repair.md,
                 spot-check.md, script-conversion.md, epub3-upgrade.md,
-                reader-compatibility.md, epubcheck-setup.md
+                reader-compatibility.md, single-file-split.md, epubcheck-setup.md
 examples/       README.md, cases.md, spotcheck-sample.md  (optional, non-normative)
 requirements-convert.txt   optional OpenCC dependency
 assets/footnote.css        note typography used by repair_epub.py

@@ -59,6 +59,7 @@ usually means calibre; an OPF `generator` meta often names the producer.
 | “Apple Books 没有封面”“书库不显示封面” | `layout` | `COVER-MISSING`; opt-in `--fix cover` |
 | “Apple Books 有封面，但 iReader/掌阅不显示” | `layout` | `COVER-COMPAT`; opt-in `--fix cover` |
 | “目录点不进去”“跳转错位” | `toc` | nav/NCX/spine/anchors |
+| “目录能跳，但进度条/章名总停在版权页或第一项” | `toc` | `SPINE-SINGLE-DOC`; opt-in `--fix split` |
 | “排版乱了”“图片不显示” | `layout` | CSS/resources/case paths |
 | “就是感觉不对” | `auto` | Fingerprint decides |
 
@@ -81,6 +82,7 @@ Screenshots answer “what does the reader do?”, not “what is in the file?�
 | A black rectangle on hover/tap | CSS `content:attr(...)` + black background |
 | Chinese words with a gap inside (`周 围`, `他 的`) | PDF line-wrap space; `TEXT-CJK-SPACE` |
 | Book opens, but library shows a blank/generic cover | No cover declaration in OPF; `COVER-MISSING`, check `--fix cover` |
+| Progress/章名 stays on “版权声明” while TOC jumps work | Whole book is one spine document with many TOC anchors; `SPINE-SINGLE-DOC`, check `--fix split` |
 | Cover shows in Apple Books but not in iReader | EPUB3 `cover-image` only, no legacy `<meta name="cover">`; `COVER-COMPAT`, check `--fix cover` |
 | A native popup with the note text | Footnotes already work; the issue is elsewhere |
 | A popup with “前往脚注 →” | The reader supports standard `noteref` + `aside` |

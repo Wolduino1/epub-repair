@@ -26,6 +26,7 @@ older notes.
 | `OPF-METADATA` | missing title/language/identifier/`dcterms:modified` | `epub3` / `metadata` |
 | `OPF-MANIFEST` | missing files, duplicate ids/hrefs | report only (case: `resources`) |
 | `OPF-SPINE` | empty spine or invalid idref | report only |
+| `SPINE-SINGLE-DOC` | one linear spine document holds multiple top-level TOC chapters (progress may stick on the first item) | `split` (opt-in; safe boundaries only) |
 | `NAV-MISSING` / `NAV-BROKEN` | EPUB3 nav absent or dangling | `nav` |
 | `NCX-MISSING` / `NCX-BROKEN` | NCX absent or dangling | `nav` (generation) / report |
 | `XHTML-NS-EPUB` | `epub:type` without `xmlns:epub` | `epub3` |

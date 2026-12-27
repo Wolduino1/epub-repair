@@ -87,3 +87,21 @@ After `--to s2t`:
 
 Running `--to t2s` on the result restores the Simplified text and keeps the ids
 and links intact.
+
+## Single-file EPUB: progress stuck on the copyright page
+
+Input: 《HTML5权威指南》 (EPUB2, 47 top-level NCX entries, 701 TOC anchors).
+The whole body was one 2.2 MB `OEBPS/text00000.html`, and the spine had one
+item. Directory jumps worked, but 掌阅 iReader treated the whole book as one
+chapter named from the first TOC entry (“版权声明”) and kept showing that
+progress label.
+
+- Diagnosis: `SPINE-SINGLE-DOC` with `spine=1, top_toc=47`.
+- `--fix split`: 48 documents (front matter + 47 entries); 701 TOC links and
+  47 NCX targets rewritten; real `<title>` added per part; trailing page-break
+  separators removed; `&nbsp;` normalized first.
+- Spot-check: visible text unchanged at 752,287 characters; 748 links/anchors
+  resolve; source and output body text match.
+- Remaining validator errors were pre-existing code-sample links in `<pre>`
+  (`/apples.html`, `simple.js`) and duplicate ids in code examples; they were
+  not changed.

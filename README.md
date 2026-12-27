@@ -16,6 +16,7 @@ running Python scripts.
 - Fix broken footnotes and endnotes, including WeRead `data-wr-footernote` exports, numbered endnotes, and “注” image icons
 - Optional PDF-conversion cleanup: extra spaces inside Chinese words, dashes, ellipses, punctuation, quotes, and middle dots
 - Optional cover repair: declare an existing image, add a cover page, and write EPUB3 `cover-image` metadata for Apple Books and iReader
+- Optional single-file split: split a whole book crammed into one spine document into chapters at top-level TOC boundaries, rewriting links and manifest/spine
 - Detect high-confidence ad/duplicate pages with `--remove-ads` preview and `--yes` execution
 - Built-in validation plus optional local EPUBCheck; read-only source-vs-output spot checks
 - Optional Simplified/Traditional Chinese conversion via OpenCC
@@ -69,6 +70,7 @@ Common options:
 - `--fix cjk-spaces`: remove PDF-wrap spaces inside Chinese words
 - `--fix pdf-artifacts`: full PDF-artifact cleanup (includes `cjk-spaces`)
 - `--fix cover`: repair missing or EPUB3-only cover metadata
+- `--fix split`: split a single-file EPUB into chapters at top-level TOC boundaries
 - `--remove-ads`: preview high-confidence ad/duplicate page removal; add `--yes` to execute
 - `-o <path>`: choose the output file
 - `--force`: overwrite an existing output file (ask first)

@@ -43,6 +43,7 @@ dump whole chapters into the conversation to "check by reading".
 | `cover` | `<meta name="cover">` points at an existing image; it agrees with the declared cover image; a spine page displays that image (first spine page when `cover.xhtml` was created); guide reference is shown if present. |
 | `encoding` | Documents that were not UTF-8 are UTF-8 now and their text sample is preserved. |
 | `pages` (ads / explicit removal) | Removed pages are listed with a snippet, the source diagnosis score/reason, and must be in the source removal plan. |
+| `split` | Concatenated visible text of all spine documents is unchanged; spine document count increased; content/NCX/nav links and anchors resolve; sample part titles are shown. |
 | `convert` | Manifest paths and `id` sets are unchanged; a visible-text before/after sample is shown. |
 
 Structural groups (`epub3`, `nav`, `css`, `titles`, `language`, `entities`,

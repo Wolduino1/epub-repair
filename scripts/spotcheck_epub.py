@@ -20,6 +20,7 @@ import os
 import posixpath
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -35,6 +36,7 @@ SPOT_GROUPS = [
     "cover",
     "encoding",
     "pages",
+    "split",
     "convert",
 ]
 
@@ -824,6 +826,116 @@ def check_convert(src: L.EpubBook, dst: L.EpubBook, samples: int):
     return ok, lines
 
 
+def _body_markup(text: str) -> str:
+    match = re.search(r"<body\b[^>]*>(.*?)</body\s*>", text or "", re.S | re.I)
+    return match.group(1) if match else ""
+
+
+def _body_plain_book(book: L.EpubBook) -> str:
+    raw = "".join(_body_markup(doc.text) for doc in book.ordered_docs())
+    return L.normalize_space(L.strip_tags(raw))
+
+
+def _link_state(book: L.EpubBook):
+    checked = 0
+    broken = []
+
+    def check_link(base_rel: str, value: str):
+        nonlocal checked
+        if not value or L.is_external_href(value):
+            return
+        target = book.resolve(base_rel, value)
+        if target is None:
+            return
+        path, fragment = target
+        if not book.exists(path) or (
+            fragment and fragment not in book.ids_for(path)
+        ):
+            broken.append((base_rel, value))
+        else:
+            checked += 1
+
+    for doc in book.ordered_docs():
+        for match in L.A_TAG_RE.finditer(doc.text):
+            attrs = L.parse_attrs(match.group(1))
+            check_link(doc.rel, attrs.get("href", ""))
+    for item in book.manifest_by_type("application/x-dtbncx+xml"):
+        resolved = book.resolve(book.opf_path, str(item.get("href") or ""))
+        if not resolved or not book.exists(resolved[0]):
+            continue
+        try:
+            entries = L.parse_ncx(book.read_text(resolved[0]))
+        except ET.ParseError:
+            continue
+        for entry in L.flatten_ncx(entries):
+            check_link(resolved[0], entry.get("src") or "")
+    nav = book.nav_item()
+    if nav:
+        resolved = book.resolve(book.opf_path, str(nav.get("href") or ""))
+        if resolved and book.exists(resolved[0]):
+            for match in L.LINK_ATTR_RE.finditer(book.read_text(resolved[0])):
+                value = match.group(2) if match.group(2) is not None else match.group(3)
+                check_link(resolved[0], value)
+    return checked, broken
+
+
+def check_split(src: L.EpubBook, dst: L.EpubBook, samples: int):
+    ok = True
+    lines = []
+    src_spine = len(L.linear_spine_paths(src))
+    dst_spine = len(L.linear_spine_paths(dst))
+    if dst_spine > src_spine:
+        lines.append("- spine 文档：%d → %d" % (src_spine, dst_spine))
+    else:
+        ok = False
+        lines.append(
+            "- 异常：spine 文档数未增加（%d → %d）" % (src_spine, dst_spine)
+        )
+    src_text = _body_plain_book(src)
+    dst_text = _body_plain_book(dst)
+    if src_text == dst_text:
+        lines.append("- 可见文本：拆分前后一致（%d 字符）" % len(src_text))
+    else:
+        ok = False
+        lines.append(
+            "- 异常：可见文本不一致（%d → %d 字符）"
+            % (len(src_text), len(dst_text))
+        )
+    src_checked, src_broken = _link_state(src)
+    dst_checked, dst_broken = _link_state(dst)
+    if len(dst_broken) > len(src_broken):
+        ok = False
+        lines.append(
+            "- 异常：新增断链 %d 个：%s"
+            % (
+                len(dst_broken) - len(src_broken),
+                ", ".join("%s -> %s" % pair for pair in dst_broken[:3]),
+            )
+        )
+    else:
+        note = (
+            "；原有断链 %d 个，未新增" % len(src_broken)
+            if src_broken
+            else ""
+        )
+        lines.append(
+            "- 链接/锚点：%d 条可解析%s" % (dst_checked, note)
+        )
+    shown = 0
+    for doc in dst.ordered_docs():
+        if shown >= max(1, min(samples, 5)):
+            break
+        body = L.normalize_space(L.strip_tags(_body_markup(doc.text)))
+        if not body:
+            continue
+        lines.append(
+            "- 样本：`%s`「%s」：`%s`"
+            % (doc.rel, doc.title or "无标题", _snippet(body, 36))
+        )
+        shown += 1
+    return ok, lines
+
+
 CHECKERS = {
     "cjk-spaces": check_cjk_spaces,
     "pdf-artifacts": check_pdf_artifacts,
@@ -833,6 +945,7 @@ CHECKERS = {
     "cover": check_cover,
     "encoding": check_encoding,
     "pages": check_pages,
+    "split": check_split,
     "convert": check_convert,
 }
 
@@ -842,12 +955,22 @@ def detect_groups(src: L.EpubBook, dst: L.EpubBook):
     dst_a = L.Analyzer(dst)
     cs, cd = src_a.counts, dst_a.counts
     groups = set()
-    if _count_cjk_common(src, dst, "src") > _count_cjk_common(src, dst, "dst"):
-        groups.add("cjk-spaces")
-    if sum(_pdf_counts_common(src, dst, "src").values()) > sum(
-        _pdf_counts_common(src, dst, "dst").values()
-    ):
-        groups.add("pdf-artifacts")
+    split_applied = bool(
+        src_a.issues.get("SPINE-SINGLE-DOC")
+        and not dst_a.issues.get("SPINE-SINGLE-DOC")
+    )
+    if split_applied:
+        if cs.get("cjk_spaces", 0) > cd.get("cjk_spaces", 0):
+            groups.add("cjk-spaces")
+        if cs.get("pdf_artifacts", 0) > cd.get("pdf_artifacts", 0):
+            groups.add("pdf-artifacts")
+    else:
+        if _count_cjk_common(src, dst, "src") > _count_cjk_common(src, dst, "dst"):
+            groups.add("cjk-spaces")
+        if sum(_pdf_counts_common(src, dst, "src").values()) > sum(
+            _pdf_counts_common(src, dst, "dst").values()
+        ):
+            groups.add("pdf-artifacts")
     if cs.get("private_notes", 0) > cd.get("private_notes", 0):
         groups.add("footnotes")
     src_top = src_a.issues.get("NOTE-NUMBERED-TOP")
@@ -868,6 +991,8 @@ def detect_groups(src: L.EpubBook, dst: L.EpubBook):
         groups.add("cover")
     if _removed_docs(src, dst):
         groups.add("pages")
+    if split_applied:
+        groups.add("split")
     src_non = [doc.rel for doc in src.ordered_docs() if not _is_utf8(doc.encoding)]
     if src_non:
         dst_docs = {doc.rel: doc for doc in dst.ordered_docs()}
